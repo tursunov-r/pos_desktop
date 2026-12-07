@@ -55,6 +55,20 @@ void main() {
     expect(await store.verifyOffline('correct-password'), false);
   });
 
+  test('cachedRefreshToken returns the saved token, and updateRefreshToken rotates it', () async {
+    final store = _testStore();
+    await store.saveAfterOnlineLogin(
+      adminId: 1,
+      password: 'correct-password',
+      permissions: ['pos'],
+      refreshToken: 'rt-1',
+    );
+    expect(await store.cachedRefreshToken(), 'rt-1');
+
+    await store.updateRefreshToken('rt-2');
+    expect(await store.cachedRefreshToken(), 'rt-2');
+  });
+
   test('cachedPermissions returns the saved permissions, and null after clear', () async {
     final store = _testStore();
     await store.saveAfterOnlineLogin(

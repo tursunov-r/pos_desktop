@@ -86,6 +86,15 @@ class CredentialStore {
     return _toHex(candidateHash) == storedHashHex;
   }
 
+  Future<String?> cachedRefreshToken() => _storage.read(key: _refreshTokenKey);
+
+  /// Rotates the cached refresh token in isolation, without a full
+  /// re-login — used after the API client exchanges a refresh token for a
+  /// new access/refresh pair (this project's refresh tokens are
+  /// rotate-on-use, so the old one must be replaced immediately).
+  Future<void> updateRefreshToken(String refreshToken) =>
+      _storage.write(key: _refreshTokenKey, value: refreshToken);
+
   Future<List<String>?> cachedPermissions() async {
     final raw = await _storage.read(key: _permissionsKey);
     if (raw == null) return null;
