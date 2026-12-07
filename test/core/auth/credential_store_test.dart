@@ -25,9 +25,14 @@ class FakeSecureStorage implements SecureStorageLike {
   Future<void> deleteAll() async => _data.clear();
 }
 
+/// Test-only cheap Argon2 cost parameters — keeps the suite fast. Production
+/// code must use [CredentialStore]'s real defaults instead.
+CredentialStore _testStore() =>
+    CredentialStore(secureStorage: FakeSecureStorage(), iterations: 1, memoryPowerOf2: 8);
+
 void main() {
   test('verifyOffline accepts the correct password and rejects a wrong one', () async {
-    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    final store = _testStore();
     await store.saveAfterOnlineLogin(
       adminId: 1,
       password: 'correct-password',
@@ -39,7 +44,7 @@ void main() {
   });
 
   test('clear() wipes credentials so verifyOffline rejects even the correct password afterward', () async {
-    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    final store = _testStore();
     await store.saveAfterOnlineLogin(
       adminId: 1,
       password: 'correct-password',
@@ -51,7 +56,7 @@ void main() {
   });
 
   test('cachedPermissions returns the saved permissions, and null after clear', () async {
-    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    final store = _testStore();
     await store.saveAfterOnlineLogin(
       adminId: 1,
       password: 'correct-password',

@@ -39,11 +39,19 @@ class _FlutterSecureStorageAdapter implements SecureStorageLike {
 /// can be verified offline, without ever persisting the plaintext password
 /// or the server's own password hash.
 class CredentialStore {
-  CredentialStore({SecureStorageLike? secureStorage})
-      : _storage =
+  /// [iterations] / [memoryPowerOf2] default to the `argon2` package's own
+  /// recommended cost parameters. Tests may override them with cheaper
+  /// values for speed — production code must not.
+  CredentialStore({
+    SecureStorageLike? secureStorage,
+    this.iterations = Argon2Parameters.DEFAULT_ITERATIONS,
+    this.memoryPowerOf2 = Argon2Parameters.DEFAULT_MEMORY_COST,
+  }) : _storage =
             secureStorage ?? _FlutterSecureStorageAdapter(FlutterSecureStorage());
 
   final SecureStorageLike _storage;
+  final int iterations;
+  final int memoryPowerOf2;
 
   static const _adminIdKey = 'pos_desktop.credential.admin_id';
   static const _passwordHashKey = 'pos_desktop.credential.password_hash';
@@ -95,8 +103,8 @@ class CredentialStore {
     final parameters = Argon2Parameters(
       Argon2Parameters.ARGON2_i,
       salt,
-      iterations: 2,
-      memoryPowerOf2: 12,
+      iterations: iterations,
+      memoryPowerOf2: memoryPowerOf2,
     );
     final generator = Argon2BytesGenerator()..init(parameters);
     final passwordBytes = parameters.converter.convert(password);

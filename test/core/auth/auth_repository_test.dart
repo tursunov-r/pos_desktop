@@ -69,7 +69,7 @@ Dio _dioWith(HttpClientAdapter adapter) {
 
 void main() {
   test('login() succeeds online and saves credentials for later offline use', () async {
-    final credentialStore = CredentialStore(secureStorage: FakeSecureStorage());
+    final credentialStore = CredentialStore(secureStorage: FakeSecureStorage(), iterations: 1, memoryPowerOf2: 8);
     final dio = _dioWith(FakeHttpClientAdapter(
       failWithConnectionError: false,
       responseBody: {
@@ -89,7 +89,7 @@ void main() {
   });
 
   test('login() falls back to offline verification on a connection error', () async {
-    final credentialStore = CredentialStore(secureStorage: FakeSecureStorage());
+    final credentialStore = CredentialStore(secureStorage: FakeSecureStorage(), iterations: 1, memoryPowerOf2: 8);
     await credentialStore.saveAfterOnlineLogin(
       adminId: 1,
       password: 'correct-password',
