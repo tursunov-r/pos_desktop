@@ -1,0 +1,65 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pos_desktop/core/auth/credential_store.dart';
+
+/// Minimal in-memory implementation of [SecureStorageLike] for tests —
+/// avoids touching the real flutter_secure_storage platform channel.
+class FakeSecureStorage implements SecureStorageLike {
+  final Map<String, String> _data = {};
+
+  @override
+  Future<void> write({required String key, required String? value}) async {
+    if (value == null) {
+      _data.remove(key);
+    } else {
+      _data[key] = value;
+    }
+  }
+
+  @override
+  Future<String?> read({required String key}) async => _data[key];
+
+  @override
+  Future<void> delete({required String key}) async => _data.remove(key);
+
+  @override
+  Future<void> deleteAll() async => _data.clear();
+}
+
+void main() {
+  test('verifyOffline accepts the correct password and rejects a wrong one', () async {
+    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    await store.saveAfterOnlineLogin(
+      adminId: 1,
+      password: 'correct-password',
+      permissions: ['pos'],
+      refreshToken: 'rt',
+    );
+    expect(await store.verifyOffline('correct-password'), true);
+    expect(await store.verifyOffline('wrong-password'), false);
+  });
+
+  test('clear() wipes credentials so verifyOffline rejects even the correct password afterward', () async {
+    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    await store.saveAfterOnlineLogin(
+      adminId: 1,
+      password: 'correct-password',
+      permissions: ['pos'],
+      refreshToken: 'rt',
+    );
+    await store.clear();
+    expect(await store.verifyOffline('correct-password'), false);
+  });
+
+  test('cachedPermissions returns the saved permissions, and null after clear', () async {
+    final store = CredentialStore(secureStorage: FakeSecureStorage());
+    await store.saveAfterOnlineLogin(
+      adminId: 1,
+      password: 'correct-password',
+      permissions: ['pos', 'refund'],
+      refreshToken: 'rt',
+    );
+    expect(await store.cachedPermissions(), ['pos', 'refund']);
+    await store.clear();
+    expect(await store.cachedPermissions(), null);
+  });
+}

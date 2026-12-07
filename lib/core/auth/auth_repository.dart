@@ -1,0 +1,82 @@
+import 'package:dio/dio.dart';
+
+import 'credential_store.dart';
+
+/// Outcome of a login attempt, whether resolved online or from the local
+/// offline credential cache.
+class LoginResult {
+  const LoginResult({
+    required this.success,
+    this.permissions,
+    this.offline = false,
+  });
+
+  final bool success;
+  final List<String>? permissions;
+
+  /// True when this result came from the offline fallback rather than a
+  /// live call to the backend.
+  final bool offline;
+}
+
+/// Logs an admin in against the backend, falling back to a locally-cached,
+/// Argon2-hashed credential when the device has no connectivity.
+class AuthRepository {
+  AuthRepository({required Dio dio, CredentialStore? credentialStore})
+      : _dio = dio,
+        _credentialStore = credentialStore ?? CredentialStore();
+
+  final Dio _dio;
+  final CredentialStore _credentialStore;
+
+  static const _connectivityFailureTypes = {
+    DioExceptionType.connectionError,
+    DioExceptionType.connectionTimeout,
+    DioExceptionType.sendTimeout,
+    DioExceptionType.receiveTimeout,
+  };
+
+  Future<LoginResult> login(String email, String password) async {
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '/admin/auth/login',
+        data: {'email': email, 'password': password},
+      );
+      final data = response.data!;
+      final admin = data['admin'] as Map<String, dynamic>;
+      final permissions = (admin['permissions'] as List).cast<String>();
+
+      await _credentialStore.saveAfterOnlineLogin(
+        adminId: admin['id'] as int,
+        password: password,
+        permissions: permissions,
+        refreshToken: data['refresh_token'] as String,
+      );
+
+      return LoginResult(success: true, permissions: permissions);
+    } on DioException catch (error) {
+      if (!_connectivityFailureTypes.contains(error.type)) {
+        // A real response came back (e.g. 401 wrong credentials) — do not
+        // mask that with the offline fallback.
+        return const LoginResult(success: false);
+      }
+
+      final isValid = await _credentialStore.verifyOffline(password);
+      if (!isValid) {
+        return const LoginResult(success: false, offline: true);
+      }
+      final permissions = await _credentialStore.cachedPermissions();
+      return LoginResult(success: true, permissions: permissions, offline: true);
+    }
+  }
+
+  Future<void> logout() async {
+    try {
+      await _dio.post('/admin/auth/logout');
+    } on DioException {
+      // Best-effort: logging out of the backend session can't happen
+      // offline, but the local credential cache must still be wiped.
+    }
+    await _credentialStore.clear();
+  }
+}
