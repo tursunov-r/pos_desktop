@@ -70,6 +70,10 @@ class _MyAppState extends State<MyApp> {
     setState(() => _permissions = result.permissions ?? []);
   }
 
+  void _onLoggedOut() {
+    setState(() => _permissions = null);
+  }
+
   @override
   void dispose() {
     _syncEngine.dispose();
@@ -90,6 +94,8 @@ class _MyAppState extends State<MyApp> {
               db: _db,
               connectivityService: _connectivityService,
               syncEngine: _syncEngine,
+              authRepository: _authRepository,
+              onLoggedOut: _onLoggedOut,
             ),
     );
   }
