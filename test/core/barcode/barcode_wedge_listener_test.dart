@@ -28,7 +28,9 @@ void main() {
 
         for (final char in 'abcdef'.split('')) {
           listener.onKey(char);
-          async.elapse(const Duration(milliseconds: 40));
+          // A real human pausing between keystrokes — well over any
+          // plausible scan-speed gate, and over the old 50ms default.
+          async.elapse(const Duration(milliseconds: 250));
         }
         listener.onEnter();
         async.flushTimers();

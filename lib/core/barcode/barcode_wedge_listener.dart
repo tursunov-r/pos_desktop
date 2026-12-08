@@ -3,21 +3,23 @@ import 'dart:async';
 /// Listens to raw keyboard input (as delivered by a hardware barcode-scanner
 /// keyboard wedge) and reassembles it into scanned codes.
 ///
-/// Scanners emit their payload as a burst of keystrokes followed by an
-/// Enter/Return, all within milliseconds. Human typing is slower per
-/// keystroke but still terminates with Enter when intentional. This listener
-/// treats any Enter as the end of an intentional code (regardless of how
-/// fast it was typed), and uses [interKeystrokeTimeout] purely to discard a
-/// buffer that's been abandoned — characters typed and then left alone with
-/// no Enter, e.g. because they were meant for some other field.
+/// Enter/Return always terminates and emits whatever's in the buffer,
+/// regardless of how fast or slow it was typed — a human keying in a code
+/// by hand (the explicit fallback for a keyboard wedge) routinely has
+/// 100-300ms between keystrokes, and that must not lose their input.
+/// [abandonmentTimeout] is NOT a scan-speed gate — it's a safety net for the
+/// one case Enter doesn't cover: characters typed and then left alone with
+/// no Enter ever arriving (e.g. meant for some other field). Its default is
+/// deliberately well above any plausible human inter-keystroke gap, so it
+/// only fires on genuine abandonment, never mid-typing.
 class BarcodeWedgeListener {
   BarcodeWedgeListener({
     required this.onCode,
-    this.interKeystrokeTimeout = const Duration(milliseconds: 50),
+    this.abandonmentTimeout = const Duration(milliseconds: 1500),
   });
 
   final void Function(String code) onCode;
-  final Duration interKeystrokeTimeout;
+  final Duration abandonmentTimeout;
 
   final StringBuffer _buffer = StringBuffer();
   Timer? _abandonTimer;
@@ -40,7 +42,7 @@ class BarcodeWedgeListener {
 
   void _restartAbandonTimer() {
     _abandonTimer?.cancel();
-    _abandonTimer = Timer(interKeystrokeTimeout, _discardBuffer);
+    _abandonTimer = Timer(abandonmentTimeout, _discardBuffer);
   }
 
   void _discardBuffer() {
