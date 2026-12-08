@@ -162,4 +162,23 @@ void main() {
     });
     expect(result, {'order_id': 123});
   });
+
+  test('placeOrder() sends cash_amount for a mixed payment', () async {
+    final fake = _apiClientReturning({'order_id': 124});
+    final repository = PosRepository(apiClient: fake.client);
+
+    await repository.placeOrder(
+      paymentMethod: 'mixed',
+      paidAmount: 40.0,
+      changeAmount: 0,
+      cashAmount: 40.0,
+    );
+
+    expect(fake.adapter.lastRequest!.data, {
+      'payment_method': 'mixed',
+      'paid_amount': 40.0,
+      'change_amount': 0.0,
+      'cash_amount': 40.0,
+    });
+  });
 }

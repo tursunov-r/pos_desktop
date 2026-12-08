@@ -85,11 +85,15 @@ class PosRepository {
   }
 
   /// `payment_method` must be one of the values `PosPlaceOrderRequest`
-  /// accepts server-side: `cash_on_delivery` or `card_terminal`.
+  /// accepts server-side: `cash_on_delivery`, `card_terminal`, or `mixed`.
+  /// `cashAmount` is only meaningful (and required server-side) for
+  /// `mixed` — how much of the order total is covered by cash, the server
+  /// recomputes the card share from this against the authoritative total.
   Future<Map<String, dynamic>> placeOrder({
     String paymentMethod = 'cash_on_delivery',
     double? paidAmount,
     double changeAmount = 0,
+    double? cashAmount,
   }) async {
     final response = await _apiClient.post<Map<String, dynamic>>(
       '/admin/pos/order/order-place',
@@ -97,6 +101,7 @@ class PosRepository {
         'payment_method': paymentMethod,
         'paid_amount': paidAmount,
         'change_amount': changeAmount,
+        'cash_amount': ?cashAmount,
       },
     );
     return response.data!;

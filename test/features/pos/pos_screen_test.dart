@@ -77,6 +77,10 @@ class FakePosRepository extends PosRepository {
   int placeOrderCallCount = 0;
   int placeOrderOfflineCallCount = 0;
   Map<String, dynamic>? lastOfflineCart;
+  String? lastPaymentMethod;
+  double? lastCashAmount;
+  double? lastPaidAmount;
+  double? lastChangeAmount;
   bool _hasCartItem = false;
 
   @override
@@ -107,6 +111,7 @@ class FakePosRepository extends PosRepository {
                 {'product_id': 1, 'product_name': 'Test product', 'price': 10.0, 'quantity': 1},
               ]
             : [],
+        'total': _hasCartItem ? 10.0 : 0.0,
       };
 
   @override
@@ -122,8 +127,13 @@ class FakePosRepository extends PosRepository {
     String paymentMethod = 'cash_on_delivery',
     double? paidAmount,
     double changeAmount = 0,
+    double? cashAmount,
   }) async {
     placeOrderCallCount++;
+    lastPaymentMethod = paymentMethod;
+    lastPaidAmount = paidAmount;
+    lastChangeAmount = changeAmount;
+    lastCashAmount = cashAmount;
     return {};
   }
 
@@ -255,6 +265,65 @@ void main() {
         'quantity': 1,
         'unit_price': 10.0,
       });
+    },
+  );
+
+  testWidgets(
+    'selecting mixed payment defaults cash to the total, then splits a partial cash edit to card',
+    (WidgetTester tester) async {
+      final repository = FakePosRepository();
+      final connectivityService = ConnectivityService(
+        connectivitySource: FakeConnectivitySource([ConnectivityResult.wifi]),
+      );
+
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PosScreen(repository: repository, connectivityService: connectivityService),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Search and add the one product (unit price 10, so cart total is
+      // 10.0) to the cart while online.
+      await tester.enterText(find.byType(TextField), '999999');
+      for (final digit in '999999'.split('')) {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(ListTile).first);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(DropdownButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Смешанная оплата').last);
+      await tester.pumpAndSettle();
+
+      // Cash defaults to the full total (10.0), card covers nothing yet.
+      expect(find.text('Картой: 0.00'), findsOneWidget);
+
+      // Cashier edits cash down to 4 — the remainder (6) goes to card, no
+      // change since cash never exceeded the total.
+      await tester.enterText(find.widgetWithText(TextField, 'Наличными'), '4');
+      await tester.pumpAndSettle();
+      expect(find.text('Картой: 6.00'), findsOneWidget);
+      expect(find.textContaining('Сдача'), findsNothing);
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Оформить заказ'));
+      await tester.pumpAndSettle();
+
+      expect(repository.placeOrderCallCount, 1);
+      expect(repository.lastPaymentMethod, 'mixed');
+      expect(repository.lastCashAmount, 4.0);
+      expect(repository.lastPaidAmount, 4.0);
+      expect(repository.lastChangeAmount, 0.0);
     },
   );
 }

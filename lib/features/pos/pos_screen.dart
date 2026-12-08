@@ -7,11 +7,12 @@ import 'pos_repository.dart';
 
 /// Payment methods accepted by `POST /admin/pos/order/order-place`
 /// (`PosPlaceOrderRequest.payment_method`). When offline, the picker is
-/// restricted to cash (`cash_on_delivery`) — a card-terminal charge needs
-/// connectivity.
+/// restricted to cash (`cash_on_delivery`) — a card-terminal or mixed
+/// charge needs connectivity.
 const _paymentMethods = <String, String>{
   'cash_on_delivery': 'Наличные',
   'card_terminal': 'Карта (терминал)',
+  'mixed': 'Смешанная оплата',
 };
 
 /// The POS screen: search/scan a product then place the order. Online, this
@@ -32,6 +33,7 @@ class PosScreen extends StatefulWidget {
 class _PosScreenState extends State<PosScreen> {
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
+  final _mixedCashController = TextEditingController();
   late final BarcodeWedgeListener _wedgeListener;
 
   List<PosProduct> _searchResults = [];
@@ -54,6 +56,7 @@ class _PosScreenState extends State<PosScreen> {
     _wedgeListener.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
+    _mixedCashController.dispose();
     super.dispose();
   }
 
@@ -163,7 +166,18 @@ class _PosScreenState extends State<PosScreen> {
       final wasOnline = _isOnline;
       final isOnline = await _refreshIsOnline();
       if (isOnline) {
-        await widget.repository.placeOrder(paymentMethod: _paymentMethod);
+        if (_paymentMethod == 'mixed') {
+          final received = double.tryParse(_mixedCashController.text) ?? 0;
+          final total = _cartTotal;
+          await widget.repository.placeOrder(
+            paymentMethod: 'mixed',
+            paidAmount: received,
+            changeAmount: _mixedChangeAmount(received, total),
+            cashAmount: _mixedCashAmount(received, total),
+          );
+        } else {
+          await widget.repository.placeOrder(paymentMethod: _paymentMethod);
+        }
         await _refreshCart();
       } else {
         // If connectivity just dropped (was online a moment ago), the sale
@@ -191,6 +205,52 @@ class _PosScreenState extends State<PosScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  double get _cartTotal => (_cart?['total'] as num?)?.toDouble() ?? 0;
+
+  /// How much of the total `received` covers in cash: everything up to the
+  /// total, the rest (if any) is charged to card.
+  double _mixedCashAmount(double received, double total) => received < total ? received : total;
+
+  /// Change is only owed if the cashier received more than the total — a
+  /// mixed payment's card share always charges exactly its own remainder,
+  /// so overpayment can only come from the cash side.
+  double _mixedChangeAmount(double received, double total) =>
+      received > total ? received - total : 0;
+
+  void _onPaymentMethodChanged(String method) {
+    setState(() {
+      _paymentMethod = method;
+      if (method == 'mixed') _mixedCashController.text = _cartTotal.toStringAsFixed(2);
+    });
+  }
+
+  /// Cash amount defaults to the full total — editing it down leaves the
+  /// remainder to card automatically; editing it above the total is a cash
+  /// overpayment with change, same as the pure-cash flow.
+  Widget _buildMixedPaymentFields() {
+    final total = _cartTotal;
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _mixedCashController,
+      builder: (context, value, _) {
+        final received = double.tryParse(value.text) ?? 0;
+        final cardAmount = total - _mixedCashAmount(received, total);
+        final changeAmount = _mixedChangeAmount(received, total);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _mixedCashController,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Наличными'),
+            ),
+            Text('Картой: ${cardAmount.toStringAsFixed(2)}'),
+            if (changeAmount > 0) Text('Сдача: ${changeAmount.toStringAsFixed(2)}'),
+          ],
+        );
+      },
+    );
   }
 
   /// Maps server cart items (GET /admin/pos/cart shape) to the same shape
@@ -287,9 +347,10 @@ class _PosScreenState extends State<PosScreen> {
                         DropdownMenuItem(value: entry.key, child: Text(entry.value)),
                     ],
                     onChanged: (value) {
-                      if (value != null) setState(() => _paymentMethod = value);
+                      if (value != null) _onPaymentMethodChanged(value);
                     },
                   ),
+                  if (_paymentMethod == 'mixed') _buildMixedPaymentFields(),
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton(
