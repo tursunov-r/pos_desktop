@@ -1,0 +1,341 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:dio/dio.dart';
+import 'package:drift/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:pos_desktop/core/auth/credential_store.dart';
+import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
+import 'package:pos_desktop/core/db/app_database.dart';
+import 'package:pos_desktop/core/network/api_client.dart';
+import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
+import 'package:pos_desktop/features/sync/sync_engine.dart';
+
+/// Fake transport that routes canned responses by request path, and can be
+/// told to throw for a given path to simulate a network drop mid-request.
+/// Mirrors the hand-written-fake pattern used throughout this test suite
+/// (e.g. test/features/catalog/catalog_sync_service_test.dart) — no mocking
+/// library in this repo.
+class FakeHttpClientAdapter implements HttpClientAdapter {
+  final Map<String, dynamic> responses = {};
+  final Set<String> failingPaths = {};
+  final List<RequestOptions> requests = [];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    requests.add(options);
+    if (failingPaths.contains(options.path)) {
+      throw DioException(
+        requestOptions: options,
+        type: DioExceptionType.connectionError,
+        error: 'simulated network drop',
+      );
+    }
+    final body = responses[options.path];
+    return ResponseBody.fromString(
+      jsonEncode(body),
+      200,
+      headers: {Headers.contentTypeHeader: [Headers.jsonContentType]},
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class FakeSecureStorage implements SecureStorageLike {
+  final Map<String, String> _data = {};
+
+  @override
+  Future<void> write({required String key, required String? value}) async {
+    if (value == null) {
+      _data.remove(key);
+    } else {
+      _data[key] = value;
+    }
+  }
+
+  @override
+  Future<String?> read({required String key}) async => _data[key];
+
+  @override
+  Future<void> delete({required String key}) async => _data.remove(key);
+
+  @override
+  Future<void> deleteAll() async => _data.clear();
+}
+
+/// Fake connectivity stream the test drives directly, instead of going
+/// through the real connectivity_plus platform channel.
+class FakeConnectivitySource implements ConnectivitySource {
+  final _controller = StreamController<List<ConnectivityResult>>.broadcast();
+
+  @override
+  Future<List<ConnectivityResult>> checkConnectivity() async => [ConnectivityResult.wifi];
+
+  @override
+  Stream<List<ConnectivityResult>> get onConnectivityChanged => _controller.stream;
+
+  void goOnline() => _controller.add([ConnectivityResult.wifi]);
+  void goOffline() => _controller.add([ConnectivityResult.none]);
+
+  void dispose() => _controller.close();
+}
+
+void main() {
+  late AppDatabase db;
+  late FakeHttpClientAdapter adapter;
+  late ApiClient apiClient;
+  late FakeConnectivitySource connectivitySource;
+  late ConnectivityService connectivityService;
+  late CatalogSyncService catalogSyncService;
+  late SyncEngine syncEngine;
+
+  setUp(() {
+    db = AppDatabase(NativeDatabase.memory());
+    adapter = FakeHttpClientAdapter();
+    final dio = Dio(BaseOptions(baseUrl: 'https://example.test/api/v1'));
+    dio.httpClientAdapter = adapter;
+    apiClient = ApiClient(
+      dio: dio,
+      credentialStore: CredentialStore(
+        secureStorage: FakeSecureStorage(),
+        iterations: 1,
+        memoryPowerOf2: 8,
+      ),
+    );
+    connectivitySource = FakeConnectivitySource();
+    connectivityService = ConnectivityService(connectivitySource: connectivitySource);
+    catalogSyncService = CatalogSyncService(apiClient: apiClient, db: db);
+    // Harmless default responses for the post-drain catalog refresh calls so
+    // they don't blow up tests that don't care about them.
+    adapter.responses['/admin/products/offline-catalog'] = {'products': []};
+
+    syncEngine = SyncEngine(
+      connectivityService: connectivityService,
+      apiClient: apiClient,
+      db: db,
+      catalogSyncService: catalogSyncService,
+    );
+  });
+
+  tearDown(() async {
+    connectivitySource.dispose();
+    await syncEngine.dispose();
+    await db.close();
+  });
+
+  Future<void> insertOutboxSale(String clientActionId) {
+    return db.into(db.outboxSale).insert(
+          OutboxSaleCompanion.insert(
+            clientActionId: clientActionId,
+            payloadJson: jsonEncode({
+              'cart': {
+                'items': [
+                  {'product_id': 1, 'name': 'Widget', 'quantity': 2, 'unit_price': 9.99},
+                ],
+              },
+              'paid_amount': 19.98,
+            }),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+  }
+
+  test(
+      'start() drains OutboxSale rows on reconnect: marks syncedAt/orderId and derives '
+      'needsAttention from resulting_stock', () async {
+    await insertOutboxSale('action-1');
+    await insertOutboxSale('action-2');
+
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {
+        'client_action_id': 'action-1',
+        'order_id': 101,
+        'lines': [
+          {'product_id': 1, 'variant': null, 'resulting_stock': 5},
+        ],
+      },
+      {
+        'client_action_id': 'action-2',
+        'order_id': 102,
+        'lines': [
+          {'product_id': 1, 'variant': null, 'resulting_stock': -3},
+        ],
+      },
+    ];
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final rows = await db.select(db.outboxSale).get();
+    final row1 = rows.firstWhere((r) => r.clientActionId == 'action-1');
+    expect(row1.syncedAt, isNotNull);
+    expect(row1.orderId, 101);
+    expect(row1.needsAttention, isFalse);
+
+    final row2 = rows.firstWhere((r) => r.clientActionId == 'action-2');
+    expect(row2.syncedAt, isNotNull);
+    expect(row2.orderId, 102);
+    expect(row2.needsAttention, isTrue);
+
+    final request = adapter.requests.firstWhere((r) => r.path == '/admin/pos/sync-offline-sales');
+    final actions = (request.data as Map<String, dynamic>)['actions'] as List;
+    expect(actions, hasLength(2));
+    final firstAction = actions.first as Map<String, dynamic>;
+    expect(firstAction['client_action_id'], 'action-1');
+    expect(firstAction['payment_method'], 'cash_on_delivery');
+    expect(firstAction['paid_amount'], 19.98);
+    final items = firstAction['items'] as List;
+    expect(items.single, {
+      'product_id': 1,
+      'variant': null,
+      'quantity': 2,
+      'price': 9.99,
+      'discount': 0,
+      'tax': 0,
+      'tax_model': 'exclude',
+    });
+  });
+
+  test(
+      'start() leaves OutboxSale rows unsynced (no crash, no partial update) when the '
+      'sync-offline-sales request throws', () async {
+    await insertOutboxSale('action-1');
+    await insertOutboxSale('action-2');
+    adapter.failingPaths.add('/admin/pos/sync-offline-sales');
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final rows = await db.select(db.outboxSale).get();
+    expect(rows.every((r) => r.syncedAt == null), isTrue);
+    expect(rows.every((r) => r.orderId == null), isTrue);
+  });
+
+  test('does not mark a row synced when its response entry has an "error" key', () async {
+    await insertOutboxSale('action-1');
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {'client_action_id': 'action-1', 'error': 'offline sale must be cash-only'},
+    ];
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final row = (await db.select(db.outboxSale).get()).single;
+    expect(row.syncedAt, isNull);
+    expect(row.orderId, isNull);
+  });
+
+  test('groups OutboxRevisionItem rows by (warehouseId, revisionId) into separate POSTs', () async {
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: 'rev-a',
+            warehouseId: 1,
+            revisionId: 10,
+            payloadJson: jsonEncode({'product_id': 1, 'variant': null, 'counted_qty': 5}),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: 'rev-b',
+            warehouseId: 2,
+            revisionId: 20,
+            payloadJson: jsonEncode({'product_id': 2, 'variant': 'red', 'counted_qty': 3}),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+
+    adapter.responses['/admin/inventory-revisions/1/10/sync-offline-items'] = [
+      {'client_action_id': 'rev-a', 'item_id': 500},
+    ];
+    adapter.responses['/admin/inventory-revisions/2/20/sync-offline-items'] = [
+      {'client_action_id': 'rev-b', 'item_id': 501},
+    ];
+    adapter.responses['/admin/warehouses/1/offline-catalog'] = {'products': []};
+    adapter.responses['/admin/warehouses/2/offline-catalog'] = {'products': []};
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final rows = await db.select(db.outboxRevisionItem).get();
+    expect(rows.every((r) => r.syncedAt != null), isTrue);
+
+    final paths = adapter.requests.map((r) => r.path).toList();
+    expect(paths, contains('/admin/inventory-revisions/1/10/sync-offline-items'));
+    expect(paths, contains('/admin/inventory-revisions/2/20/sync-offline-items'));
+    // Both distinct warehouses touched by the drained revision items get a
+    // catalog refresh call.
+    expect(paths, contains('/admin/warehouses/1/offline-catalog'));
+    expect(paths, contains('/admin/warehouses/2/offline-catalog'));
+  });
+
+  test('a failing group leaves only that group unsynced while the other group still syncs', () async {
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: 'rev-a',
+            warehouseId: 1,
+            revisionId: 10,
+            payloadJson: jsonEncode({'product_id': 1, 'variant': null, 'counted_qty': 5}),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: 'rev-b',
+            warehouseId: 2,
+            revisionId: 20,
+            payloadJson: jsonEncode({'product_id': 2, 'variant': 'red', 'counted_qty': 3}),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+
+    adapter.failingPaths.add('/admin/inventory-revisions/1/10/sync-offline-items');
+    adapter.responses['/admin/inventory-revisions/2/20/sync-offline-items'] = [
+      {'client_action_id': 'rev-b', 'item_id': 501},
+    ];
+    adapter.responses['/admin/warehouses/1/offline-catalog'] = {'products': []};
+    adapter.responses['/admin/warehouses/2/offline-catalog'] = {'products': []};
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final rows = await db.select(db.outboxRevisionItem).get();
+    final rowA = rows.firstWhere((r) => r.clientActionId == 'rev-a');
+    final rowB = rows.firstWhere((r) => r.clientActionId == 'rev-b');
+    expect(rowA.syncedAt, isNull);
+    expect(rowB.syncedAt, isNotNull);
+  });
+
+  test('pendingCount reflects unsynced rows across both outbox tables', () async {
+    await insertOutboxSale('action-1');
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: 'rev-a',
+            warehouseId: 1,
+            revisionId: 10,
+            payloadJson: jsonEncode({'product_id': 1, 'variant': null, 'counted_qty': 5}),
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        );
+
+    final counts = <int>[];
+    final sub = syncEngine.pendingCount.listen(counts.add);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await sub.cancel();
+
+    expect(counts.last, 2);
+  });
+}
