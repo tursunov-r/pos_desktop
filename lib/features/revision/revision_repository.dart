@@ -1,3 +1,9 @@
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
 
 /// A product row as returned by `GET /admin/warehouses/search-products` —
@@ -99,9 +105,12 @@ class RevisionItem {
 /// `/admin/inventory-revisions/*` REST endpoints for the Revision screen's
 /// online path (Task 17). Offline support is Task 18.
 class RevisionRepository {
-  RevisionRepository({required ApiClient apiClient}) : _apiClient = apiClient;
+  RevisionRepository({required ApiClient apiClient, AppDatabase? db})
+      : _apiClient = apiClient,
+        _db = db;
 
   final ApiClient _apiClient;
+  final AppDatabase? _db;
 
   /// `source_warehouse_id` is sent so the backend attaches `stock_by_variant`
   /// (real current stock at this warehouse) to each result — the revision
@@ -176,5 +185,71 @@ class RevisionRepository {
       data: {'product_id': productId, 'variant': variant},
     );
     return RevisionItem.fromJson(response.data!);
+  }
+
+  /// Local-cache search used when offline: exact `productCode` match first
+  /// (barcode scans are exact), falling back to a case-insensitive
+  /// `productName`/`productCode` LIKE for manual text search — same
+  /// exact-then-fallback shape as `PosRepository.searchProductOffline`.
+  /// Scoped to [warehouseId] since `WarehouseStockCache` holds rows for
+  /// every warehouse synced locally. Each row IS already scoped to one
+  /// variant, so it maps onto [RevisionSearchProduct] with a single-entry
+  /// `stockByVariant` — letting the screen reuse the exact same search-tab
+  /// UI and default-quantity logic as the online path.
+  Future<List<RevisionSearchProduct>> searchProductsOffline({
+    required int warehouseId,
+    required String query,
+  }) async {
+    final db = _db!;
+    final exactMatches = await (db.select(db.warehouseStockCache)
+          ..where((t) => t.warehouseId.equals(warehouseId) & t.productCode.equals(query)))
+        .get();
+    final rows = exactMatches.isNotEmpty
+        ? exactMatches
+        : await (db.select(db.warehouseStockCache)
+              ..where((t) =>
+                  t.warehouseId.equals(warehouseId) &
+                  (t.productName.like('%$query%') | t.productCode.like('%$query%'))))
+            .get();
+    return rows.map(_revisionSearchProductFromCacheRow).toList();
+  }
+
+  RevisionSearchProduct _revisionSearchProductFromCacheRow(WarehouseStockCacheData row) =>
+      RevisionSearchProduct(
+        id: row.productId,
+        name: row.productName,
+        code: row.productCode,
+        currentStock: row.systemQty,
+        thumbnail: null,
+        variantTypes: row.variant.isEmpty ? const [] : [row.variant],
+        stockByVariant: {row.variant: row.systemQty},
+      );
+
+  /// Queues a count made while offline: writes exactly one
+  /// `OutboxRevisionItem` row with a fresh idempotency key. The payload
+  /// shape (`product_id`/`variant`/`counted_qty`) matches what the real
+  /// `add_revision_item`/`zero_revision_item` endpoints need, so a future
+  /// sync engine can submit it as-is.
+  Future<void> addCountOffline({
+    required int warehouseId,
+    required int revisionId,
+    required int productId,
+    required String? variant,
+    required int countedQty,
+  }) async {
+    final db = _db!;
+    await db.into(db.outboxRevisionItem).insert(
+          OutboxRevisionItemCompanion.insert(
+            clientActionId: const Uuid().v4(),
+            warehouseId: warehouseId,
+            revisionId: revisionId,
+            payloadJson: jsonEncode({
+              'product_id': productId,
+              'variant': variant,
+              'counted_qty': countedQty,
+            }),
+            createdAt: DateTime.now(),
+          ),
+        );
   }
 }

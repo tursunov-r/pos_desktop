@@ -2,25 +2,32 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/barcode/barcode_wedge_listener.dart';
+import '../../core/connectivity/connectivity_service.dart';
 import 'revision_repository.dart';
 
 /// The stock-revision screen: search/scan a product to add it to the
 /// revision, or work through the "not included" list — products at this
 /// warehouse with no item in the revision yet — confirming each with either
 /// its system quantity ("Добавить") or zero ("Обнулить"). Mirrors
-/// `RevisionForm.vue`'s behavior; online path only (Task 17) — offline is
-/// Task 18.
+/// `RevisionForm.vue`'s behavior (Task 17, online). Offline (Task 18): search
+/// reads the local `WarehouseStockCache` and a count is queued via
+/// `RevisionRepository.addCountOffline` instead. The "not included" list and
+/// the "already counted on server" resume-on-open feature are inherently
+/// online-only (both need a live server round-trip), so they're unavailable
+/// while offline.
 class RevisionScreen extends StatefulWidget {
   const RevisionScreen({
     super.key,
     required this.repository,
     required this.warehouseId,
     required this.revisionId,
+    required this.connectivityService,
   });
 
   final RevisionRepository repository;
   final int warehouseId;
   final int revisionId;
+  final ConnectivityService connectivityService;
 
   @override
   State<RevisionScreen> createState() => _RevisionScreenState();
@@ -45,13 +52,37 @@ class _RevisionScreenState extends State<RevisionScreen> {
   bool _showNotIncluded = false;
   bool _notIncludedLoaded = false;
   bool _isLoading = false;
+  bool _isOnline = true;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
     _wedgeListener = BarcodeWedgeListener(onCode: _onScannedCode);
-    _loadExistingItems();
+    _init();
+  }
+
+  Future<void> _init() async {
+    final isOnline = await _refreshIsOnline();
+    // Resuming already-counted items requires a live server round-trip
+    // (RevisionRepository.getRevision) — skip it while offline rather than
+    // attempting a call that can only fail.
+    if (isOnline) await _loadExistingItems();
+  }
+
+  /// Re-checks connectivity fresh (never trusts the cached [_isOnline] from
+  /// a previous check) and updates [_isOnline] to match, so every
+  /// online/offline branch decision — search, add-count — acts on the
+  /// device's current state, not whatever it was at screen init. Mirrors
+  /// `PosScreen._refreshIsOnline`.
+  Future<bool> _refreshIsOnline() async {
+    final isOnline = await widget.connectivityService.isOnlineNow();
+    if (!mounted) return isOnline;
+    setState(() {
+      _isOnline = isOnline;
+      if (!isOnline) _showNotIncluded = false;
+    });
+    return isOnline;
   }
 
   Future<void> _loadExistingItems() async {
@@ -103,10 +134,16 @@ class _RevisionScreenState extends State<RevisionScreen> {
       _errorMessage = null;
     });
     try {
-      final results = await widget.repository.searchProducts(
-        warehouseId: widget.warehouseId,
-        query: query,
-      );
+      final isOnline = await _refreshIsOnline();
+      final results = isOnline
+          ? await widget.repository.searchProducts(
+              warehouseId: widget.warehouseId,
+              query: query,
+            )
+          : await widget.repository.searchProductsOffline(
+              warehouseId: widget.warehouseId,
+              query: query,
+            );
       if (!mounted) return;
       setState(() => _searchResults = results);
     } catch (_) {
@@ -132,13 +169,20 @@ class _RevisionScreenState extends State<RevisionScreen> {
     try {
       final defaultVariant = product.variantTypes.isNotEmpty ? product.variantTypes.first : null;
       final countedQty = _searchResultCountedQty[product.id] ?? _defaultSearchResultQty(product);
-      final item = await widget.repository.addItem(
-        warehouseId: widget.warehouseId,
-        revisionId: widget.revisionId,
-        productId: product.id,
-        countedQty: countedQty,
-        variant: defaultVariant,
-      );
+      final isOnline = await _refreshIsOnline();
+      final item = isOnline
+          ? await widget.repository.addItem(
+              warehouseId: widget.warehouseId,
+              revisionId: widget.revisionId,
+              productId: product.id,
+              countedQty: countedQty,
+              variant: defaultVariant,
+            )
+          : await _addCountOfflineAndBuildItem(
+              product: product,
+              variant: defaultVariant,
+              countedQty: countedQty,
+            );
       if (!mounted) return;
       setState(() {
         _addedItems.add((item: item, fromServer: false));
@@ -152,6 +196,33 @@ class _RevisionScreenState extends State<RevisionScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  /// Queues the count via [RevisionRepository.addCountOffline] and builds a
+  /// local [RevisionItem] to show in the "already counted" panel — the
+  /// offline path has no server response to build one from, and `id: 0`
+  /// marks it as not yet assigned a real server id (it only gets one once a
+  /// future sync engine submits the queued `OutboxRevisionItem`).
+  Future<RevisionItem> _addCountOfflineAndBuildItem({
+    required RevisionSearchProduct product,
+    required String? variant,
+    required int countedQty,
+  }) async {
+    await widget.repository.addCountOffline(
+      warehouseId: widget.warehouseId,
+      revisionId: widget.revisionId,
+      productId: product.id,
+      variant: variant,
+      countedQty: countedQty,
+    );
+    return RevisionItem(
+      id: 0,
+      productName: product.name,
+      productCode: product.code,
+      variant: variant,
+      systemQtySnapshot: product.currentStock,
+      countedQty: countedQty,
+    );
   }
 
   Future<void> _openNotIncludedTab() async {
@@ -254,7 +325,8 @@ class _RevisionScreenState extends State<RevisionScreen> {
                       ChoiceChip(
                         label: const Text('Не вошедшие в ревизию'),
                         selected: _showNotIncluded,
-                        onSelected: (_) => _openNotIncludedTab(),
+                        // Needs a live server round-trip — unavailable offline.
+                        onSelected: _isOnline ? (_) => _openNotIncludedTab() : null,
                       ),
                     ],
                   ),
