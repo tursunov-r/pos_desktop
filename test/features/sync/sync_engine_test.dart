@@ -345,6 +345,33 @@ void main() {
     expect(row.orderId, 101);
   });
 
+  test(
+      'start() drains eagerly when already online, without waiting for an onlineStream '
+      'transition (connectivity_plus never emits an initial value on subscribe)', () async {
+    await insertOutboxSale('action-1');
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {
+        'client_action_id': 'action-1',
+        'order_id': 101,
+        'lines': <Map<String, dynamic>>[],
+      },
+    ];
+
+    // No connectivitySource.goOnline() call here — the fake's
+    // checkConnectivity() already reports online, mirroring a device that
+    // logged in while already connected and never sees a transition.
+    await syncEngine.start();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final row = (await db.select(db.outboxSale).get()).single;
+    expect(row.syncedAt, isNotNull);
+    expect(row.orderId, 101);
+    expect(
+      adapter.requests.map((r) => r.path),
+      contains('/admin/products/offline-catalog'),
+    );
+  });
+
   test('pendingCount reflects unsynced rows across both outbox tables', () async {
     await insertOutboxSale('action-1');
     await db.into(db.outboxRevisionItem).insert(

@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:pos_desktop/core/auth/auth_repository.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/db/app_database.dart';
 import 'package:pos_desktop/core/nav/nav_config.dart';
@@ -22,6 +23,8 @@ class NavShell extends StatefulWidget {
     required this.db,
     required this.connectivityService,
     required this.syncEngine,
+    required this.authRepository,
+    required this.onLoggedOut,
   });
 
   final List<String> permissions;
@@ -29,9 +32,27 @@ class NavShell extends StatefulWidget {
   final AppDatabase db;
   final ConnectivityService connectivityService;
   final SyncEngine syncEngine;
+  final AuthRepository authRepository;
+
+  /// Signals the composition root (`main.dart`'s `_MyAppState`) to drop back
+  /// to the login screen after a successful logout — `NavShell` has no
+  /// other way to reach the session state that owns that branching.
+  final VoidCallback onLoggedOut;
 
   @override
   State<NavShell> createState() => _NavShellState();
+}
+
+/// The logout action's actual logic, pulled out of `_NavShellState` so it's
+/// testable with a plain `test()` — a widget test that pumps `NavShell`
+/// subscribes `NeedsAttentionBanner` to a real drift `.watch()` stream via
+/// `SyncEngine`, which hangs this project's `flutter test` at teardown (a
+/// sqlite3-FFI/`testWidgets` interaction, reproduced with zero plan-specific
+/// code involved — not a bug in this feature).
+@visibleForTesting
+Future<void> performLogout(AuthRepository authRepository, VoidCallback onLoggedOut) async {
+  await authRepository.logout();
+  onLoggedOut();
 }
 
 class _NavShellState extends State<NavShell> {
@@ -42,6 +63,7 @@ class _NavShellState extends State<NavShell> {
     final entries = visibleNavEntries(widget.permissions);
     if (entries.isEmpty) {
       return Scaffold(
+        appBar: _buildAppBar(),
         body: Column(
           children: [
             NeedsAttentionBanner(
@@ -57,6 +79,7 @@ class _NavShellState extends State<NavShell> {
     final selectedIndex = _selectedIndex.clamp(0, entries.length - 1);
 
     return Scaffold(
+      appBar: _buildAppBar(),
       body: Column(
         children: [
           NeedsAttentionBanner(
@@ -88,6 +111,21 @@ class _NavShellState extends State<NavShell> {
       ),
     );
   }
+
+  AppBar _buildAppBar() {
+    return AppBar(
+      title: const Text('POS'),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.logout),
+          tooltip: 'Выйти',
+          onPressed: _logout,
+        ),
+      ],
+    );
+  }
+
+  Future<void> _logout() => performLogout(widget.authRepository, widget.onLoggedOut);
 
   Widget _screenFor(NavEntry entry) {
     switch (entry.name) {

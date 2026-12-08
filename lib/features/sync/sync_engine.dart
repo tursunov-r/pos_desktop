@@ -47,6 +47,16 @@ class SyncEngine {
     _subscription = _connectivityService.onlineStream.listen((online) {
       if (online) unawaited(_drain());
     });
+    // connectivity_plus's onConnectivityChanged never emits an initial value
+    // on subscribe, so a device that's already online when start() runs
+    // (the common "logged in online" path) would otherwise never see an
+    // offline→online *transition* and would never seed its catalog caches
+    // or drain a leftover outbox from a previous session. Check once here
+    // and drain eagerly if already online; _draining guards against this
+    // racing a stream event that fires immediately after.
+    if (await _connectivityService.isOnlineNow()) {
+      unawaited(_drain());
+    }
   }
 
   Future<void> dispose() async {
