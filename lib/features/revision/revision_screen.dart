@@ -32,9 +32,15 @@ class _RevisionScreenState extends State<RevisionScreen> {
   late final BarcodeWedgeListener _wedgeListener;
 
   List<RevisionSearchProduct> _searchResults = [];
+  final Map<int, int> _searchResultCountedQty = {};
   List<NotIncludedProduct> _notIncluded = [];
   final Map<String, int> _notIncludedCountedQty = {};
-  final List<RevisionItem> _addedItems = [];
+
+  /// `fromServer: true` for items the revision already had on open (loaded
+  /// via [RevisionRepository.getRevision]); `false` for items added during
+  /// this session. Kept distinct only to label the two in the UI — both
+  /// mean "already in the revision" for dedup-awareness purposes.
+  final List<({RevisionItem item, bool fromServer})> _addedItems = [];
 
   bool _showNotIncluded = false;
   bool _notIncludedLoaded = false;
@@ -45,6 +51,26 @@ class _RevisionScreenState extends State<RevisionScreen> {
   void initState() {
     super.initState();
     _wedgeListener = BarcodeWedgeListener(onCode: _onScannedCode);
+    _loadExistingItems();
+  }
+
+  Future<void> _loadExistingItems() async {
+    setState(() => _isLoading = true);
+    try {
+      final items = await widget.repository.getRevision(
+        warehouseId: widget.warehouseId,
+        revisionId: widget.revisionId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _addedItems.addAll(items.map((item) => (item: item, fromServer: true)));
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Не удалось загрузить ревизию');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
   }
 
   @override
@@ -91,21 +117,33 @@ class _RevisionScreenState extends State<RevisionScreen> {
     }
   }
 
+  /// Default counted quantity for a search result: the real current stock
+  /// at this warehouse for its (first) variant, falling back to `1` only
+  /// when the backend has no stock figure for it — mirrors
+  /// `RevisionForm.vue`'s `addProduct`. Can be overridden before adding via
+  /// the inline field in `_buildItemsTab`.
+  int _defaultSearchResultQty(RevisionSearchProduct product) {
+    final defaultVariant = product.variantTypes.isNotEmpty ? product.variantTypes.first : '';
+    return product.stockByVariant[defaultVariant] ?? 1;
+  }
+
   Future<void> _addSearchResult(RevisionSearchProduct product) async {
     setState(() => _isLoading = true);
     try {
       final defaultVariant = product.variantTypes.isNotEmpty ? product.variantTypes.first : null;
+      final countedQty = _searchResultCountedQty[product.id] ?? _defaultSearchResultQty(product);
       final item = await widget.repository.addItem(
         warehouseId: widget.warehouseId,
         revisionId: widget.revisionId,
         productId: product.id,
-        countedQty: 1,
+        countedQty: countedQty,
         variant: defaultVariant,
       );
       if (!mounted) return;
       setState(() {
-        _addedItems.add(item);
+        _addedItems.add((item: item, fromServer: false));
         _searchResults = [];
+        _searchResultCountedQty.clear();
         _searchController.clear();
       });
     } catch (_) {
@@ -159,7 +197,7 @@ class _RevisionScreenState extends State<RevisionScreen> {
       );
       if (!mounted) return;
       setState(() {
-        _addedItems.add(item);
+        _addedItems.add((item: item, fromServer: false));
         _notIncluded.remove(product);
       });
     } catch (_) {
@@ -181,7 +219,7 @@ class _RevisionScreenState extends State<RevisionScreen> {
       );
       if (!mounted) return;
       setState(() {
-        _addedItems.add(item);
+        _addedItems.add((item: item, fromServer: false));
         _notIncluded.remove(product);
       });
     } catch (_) {
@@ -239,15 +277,20 @@ class _RevisionScreenState extends State<RevisionScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('Добавлено в этой сессии', style: TextStyle(fontWeight: FontWeight.bold)),
+                  const Text('Учтено в ревизии', style: TextStyle(fontWeight: FontWeight.bold)),
                   Expanded(
                     child: ListView.builder(
                       itemCount: _addedItems.length,
                       itemBuilder: (context, index) {
-                        final item = _addedItems[index];
+                        final entry = _addedItems[index];
+                        final item = entry.item;
                         return ListTile(
                           title: Text(item.productName),
-                          subtitle: Text(item.variant ?? item.productCode),
+                          subtitle: Text(
+                            entry.fromServer
+                                ? '${item.variant ?? item.productCode} · ранее'
+                                : '${item.variant ?? item.productCode} · сейчас',
+                          ),
                           trailing: Text('${item.countedQty}'),
                         );
                       },
@@ -283,10 +326,33 @@ class _RevisionScreenState extends State<RevisionScreen> {
             itemCount: _searchResults.length,
             itemBuilder: (context, index) {
               final product = _searchResults[index];
+              final qty = _searchResultCountedQty[product.id] ?? _defaultSearchResultQty(product);
               return ListTile(
                 title: Text(product.name),
-                subtitle: Text('${product.code} · ${product.currentStock} шт.'),
-                onTap: () => _addSearchResult(product),
+                subtitle: Text('${product.code} · на складе: ${product.currentStock}'),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 72,
+                      child: TextFormField(
+                        key: ValueKey('search-result-qty-${product.id}'),
+                        initialValue: '$qty',
+                        decoration: const InputDecoration(labelText: 'Фактически'),
+                        keyboardType: TextInputType.number,
+                        onChanged: (value) {
+                          final parsed = int.tryParse(value);
+                          if (parsed != null) _searchResultCountedQty[product.id] = parsed;
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    TextButton(
+                      onPressed: () => _addSearchResult(product),
+                      child: const Text('Добавить'),
+                    ),
+                  ],
+                ),
               );
             },
           ),

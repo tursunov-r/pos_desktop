@@ -65,9 +65,17 @@ class FakeRevisionRepository extends RevisionRepository {
         currentStock: 5,
         thumbnail: null,
         variantTypes: [],
+        stockByVariant: {},
       ),
     ];
   }
+
+  @override
+  Future<List<RevisionItem>> getRevision({
+    required int warehouseId,
+    required int revisionId,
+  }) async =>
+      const [];
 }
 
 void main() {
@@ -106,4 +114,94 @@ void main() {
       expect(repository.searchProductsCallCount, 1);
     },
   );
+
+  testWidgets(
+    'items already in the revision (from a prior session) are shown on open',
+    (WidgetTester tester) async {
+      final repository = _FakeRevisionRepositoryWithExistingItems();
+
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RevisionScreen(repository: repository, warehouseId: 5, revisionId: 9),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Already counted'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a search result defaults its counted quantity field to stock_by_variant, not a hardcoded 1',
+    (WidgetTester tester) async {
+      final repository = _FakeRevisionRepositoryWithStock();
+
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RevisionScreen(repository: repository, warehouseId: 5, revisionId: 9),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.byType(TextField), '999999');
+      for (final digit in '999999'.split('')) {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+
+      final qtyField = tester.widget<TextFormField>(
+        find.byKey(const ValueKey('search-result-qty-1')),
+      );
+      expect(qtyField.initialValue, '42');
+    },
+  );
+}
+
+class _FakeRevisionRepositoryWithExistingItems extends FakeRevisionRepository {
+  @override
+  Future<List<RevisionItem>> getRevision({
+    required int warehouseId,
+    required int revisionId,
+  }) async =>
+      const [
+        RevisionItem(
+          id: 50,
+          productName: 'Already counted',
+          productCode: 'SKU-OLD',
+          variant: null,
+          systemQtySnapshot: 3,
+          countedQty: 3,
+        ),
+      ];
+}
+
+class _FakeRevisionRepositoryWithStock extends FakeRevisionRepository {
+  @override
+  Future<List<RevisionSearchProduct>> searchProducts({
+    required int warehouseId,
+    required String query,
+  }) async {
+    searchProductsCallCount++;
+    return const [
+      RevisionSearchProduct(
+        id: 1,
+        name: 'Test product',
+        code: '999999',
+        currentStock: 42,
+        thumbnail: null,
+        variantTypes: [],
+        stockByVariant: {'': 42},
+      ),
+    ];
+  }
 }

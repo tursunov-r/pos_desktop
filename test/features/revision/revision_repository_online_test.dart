@@ -73,7 +73,8 @@ class FakeSecureStorage implements SecureStorageLike {
 
 void main() {
   test(
-    'searchProducts() calls GET /admin/warehouses/search-products with include_out_of_stock=true and maps products',
+    'searchProducts() calls GET /admin/warehouses/search-products with source_warehouse_id, '
+    'include_out_of_stock=true, and maps products including stock_by_variant',
     () async {
       final fake = _apiClientReturning({
         'products': [
@@ -84,6 +85,7 @@ void main() {
             'current_stock': 42,
             'thumbnail': 'widget.jpg',
             'variant_types': ['Red', 'Blue'],
+            'stock_by_variant': {'Red': 42, 'Blue': 7},
           },
         ],
       });
@@ -95,6 +97,7 @@ void main() {
       expect(fake.adapter.lastRequest!.method, 'GET');
       expect(fake.adapter.lastRequest!.queryParameters, {
         'query': '999999',
+        'source_warehouse_id': 5,
         'include_out_of_stock': true,
       });
       expect(products, hasLength(1));
@@ -104,6 +107,30 @@ void main() {
       expect(products.single.currentStock, 42);
       expect(products.single.thumbnail, 'widget.jpg');
       expect(products.single.variantTypes, ['Red', 'Blue']);
+      expect(products.single.stockByVariant, {'Red': 42, 'Blue': 7});
+    },
+  );
+
+  test(
+    'searchProducts() defaults stockByVariant to an empty map when the response omits it',
+    () async {
+      final fake = _apiClientReturning({
+        'products': [
+          {
+            'id': 1,
+            'name': 'Widget',
+            'code': 'SKU-1',
+            'current_stock': 42,
+            'thumbnail': null,
+            'variant_types': <String>[],
+          },
+        ],
+      });
+      final repository = RevisionRepository(apiClient: fake.client);
+
+      final products = await repository.searchProducts(warehouseId: 5, query: '999999');
+
+      expect(products.single.stockByVariant, <String, int>{});
     },
   );
 
@@ -199,6 +226,40 @@ void main() {
       expect(item.id, 101);
       expect(item.countedQty, 0);
       expect(item.variant, isNull);
+    },
+  );
+
+  test(
+    'getRevision() calls GET /admin/inventory-revisions/{warehouseId}/{revisionId} and maps existing items',
+    () async {
+      final fake = _apiClientReturning({
+        'id': 9,
+        'warehouse_id': 5,
+        'status': 'draft',
+        'items': [
+          {
+            'id': 100,
+            'product_name': 'Widget',
+            'product_code': 'SKU-1',
+            'variant': 'Red',
+            'system_qty_snapshot': 7,
+            'counted_qty': 5,
+          },
+        ],
+      });
+      final repository = RevisionRepository(apiClient: fake.client);
+
+      final items = await repository.getRevision(warehouseId: 5, revisionId: 9);
+
+      expect(fake.adapter.lastRequest!.path, '/admin/inventory-revisions/5/9');
+      expect(fake.adapter.lastRequest!.method, 'GET');
+      expect(items, hasLength(1));
+      expect(items.single.id, 100);
+      expect(items.single.productName, 'Widget');
+      expect(items.single.productCode, 'SKU-1');
+      expect(items.single.variant, 'Red');
+      expect(items.single.systemQtySnapshot, 7);
+      expect(items.single.countedQty, 5);
     },
   );
 }

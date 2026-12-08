@@ -2,9 +2,10 @@ import '../../core/network/api_client.dart';
 
 /// A product row as returned by `GET /admin/warehouses/search-products` —
 /// the shared product-search endpoint also used by the transfer-request
-/// picker (there it's called with `source_warehouse_id` set; revisions never
-/// pass it, since a revision's search isn't scoped to a single warehouse's
-/// stock the way a transfer source picker is).
+/// picker. Revisions pass `source_warehouse_id` too (same as that picker),
+/// so the backend attaches `stock_by_variant`: real current stock at this
+/// warehouse, keyed by variant name (`""` for a plain product) — the
+/// default counted quantity should come from here, not a fabricated `1`.
 class RevisionSearchProduct {
   const RevisionSearchProduct({
     required this.id,
@@ -13,6 +14,7 @@ class RevisionSearchProduct {
     required this.currentStock,
     required this.thumbnail,
     required this.variantTypes,
+    required this.stockByVariant,
   });
 
   final int id;
@@ -21,6 +23,7 @@ class RevisionSearchProduct {
   final int currentStock;
   final String? thumbnail;
   final List<String> variantTypes;
+  final Map<String, int> stockByVariant;
 
   factory RevisionSearchProduct.fromJson(Map<String, dynamic> json) => RevisionSearchProduct(
         id: json['id'] as int,
@@ -29,6 +32,7 @@ class RevisionSearchProduct {
         currentStock: json['current_stock'] as int,
         thumbnail: json['thumbnail'] as String?,
         variantTypes: (json['variant_types'] as List? ?? const []).cast<String>(),
+        stockByVariant: (json['stock_by_variant'] as Map?)?.cast<String, int>() ?? const {},
       );
 }
 
@@ -99,20 +103,41 @@ class RevisionRepository {
 
   final ApiClient _apiClient;
 
-  /// `warehouseId` is accepted for symmetry with this repository's other
-  /// methods but deliberately not sent — `source_warehouse_id` on this
-  /// endpoint scopes results to one warehouse's stock, which is what the
-  /// transfer-request picker wants, not a revision search.
+  /// `source_warehouse_id` is sent so the backend attaches `stock_by_variant`
+  /// (real current stock at this warehouse) to each result — the revision
+  /// screen defaults a scanned/added item's counted quantity from that, same
+  /// as `RevisionForm.vue`'s `searchItemProducts`. `include_out_of_stock` is
+  /// still `true`: a revision needs to find and count a product regardless
+  /// of what the system currently shows there.
   Future<List<RevisionSearchProduct>> searchProducts({
     required int warehouseId,
     required String query,
   }) async {
     final response = await _apiClient.get<Map<String, dynamic>>(
       '/admin/warehouses/search-products',
-      queryParameters: {'query': query, 'include_out_of_stock': true},
+      queryParameters: {
+        'query': query,
+        'source_warehouse_id': warehouseId,
+        'include_out_of_stock': true,
+      },
     );
     final products = (response.data!['products'] as List).cast<Map<String, dynamic>>();
     return products.map(RevisionSearchProduct.fromJson).toList();
+  }
+
+  /// Existing items already recorded in this revision, for resuming after a
+  /// restart/navigation away instead of starting the "already counted" list
+  /// empty — matches `RevisionForm.vue`'s `created()`, which loads the
+  /// revision (and its items) up front.
+  Future<List<RevisionItem>> getRevision({
+    required int warehouseId,
+    required int revisionId,
+  }) async {
+    final response = await _apiClient.get<Map<String, dynamic>>(
+      '/admin/inventory-revisions/$warehouseId/$revisionId',
+    );
+    final items = (response.data!['items'] as List).cast<Map<String, dynamic>>();
+    return items.map(RevisionItem.fromJson).toList();
   }
 
   Future<List<NotIncludedProduct>> listNotIncluded({
