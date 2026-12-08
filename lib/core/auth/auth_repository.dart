@@ -9,6 +9,7 @@ class LoginResult {
     required this.success,
     this.permissions,
     this.offline = false,
+    this.accessToken,
   });
 
   final bool success;
@@ -17,6 +18,11 @@ class LoginResult {
   /// True when this result came from the offline fallback rather than a
   /// live call to the backend.
   final bool offline;
+
+  /// The fresh access token from the online login response. Null for the
+  /// offline-fallback path, which never reached the server and so has no
+  /// fresh token to hand back.
+  final String? accessToken;
 }
 
 /// Logs an admin in against the backend, falling back to a locally-cached,
@@ -53,7 +59,11 @@ class AuthRepository {
         refreshToken: data['refresh_token'] as String,
       );
 
-      return LoginResult(success: true, permissions: permissions);
+      return LoginResult(
+        success: true,
+        permissions: permissions,
+        accessToken: data['access_token'] as String,
+      );
     } on DioException catch (error) {
       if (!_connectivityFailureTypes.contains(error.type)) {
         // A real response came back (e.g. 401 wrong credentials) — do not
