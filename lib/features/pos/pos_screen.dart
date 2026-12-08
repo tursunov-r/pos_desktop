@@ -58,13 +58,22 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   Future<void> _refreshConnectivityAndCart() async {
+    final isOnline = await _refreshIsOnline();
+    if (isOnline) await _refreshCart();
+  }
+
+  /// Re-checks connectivity fresh (never trusts the cached [_isOnline] from
+  /// a previous check) and updates [_isOnline] to match, so every
+  /// online/offline branch decision — search, add-to-cart, checkout — acts
+  /// on the device's current state, not whatever it was at screen init.
+  Future<bool> _refreshIsOnline() async {
     final isOnline = await widget.connectivityService.isOnlineNow();
-    if (!mounted) return;
+    if (!mounted) return isOnline;
     setState(() {
       _isOnline = isOnline;
       if (!isOnline) _paymentMethod = 'cash_on_delivery';
     });
-    if (isOnline) await _refreshCart();
+    return isOnline;
   }
 
   void _onKeyEvent(KeyEvent event) {
@@ -89,7 +98,8 @@ class _PosScreenState extends State<PosScreen> {
       _errorMessage = null;
     });
     try {
-      final results = _isOnline
+      final isOnline = await _refreshIsOnline();
+      final results = isOnline
           ? await widget.repository.searchProduct(query)
           : await widget.repository.searchProductOffline(query);
       if (!mounted) return;
@@ -114,7 +124,7 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   Future<void> _addToCart(PosProduct product) async {
-    if (!_isOnline) {
+    if (!await _refreshIsOnline()) {
       setState(() {
         final existingIndex =
             _offlineCartItems.indexWhere((item) => item['product_id'] == product.id);
@@ -147,11 +157,19 @@ class _PosScreenState extends State<PosScreen> {
   Future<void> _placeOrder() async {
     setState(() => _isLoading = true);
     try {
-      if (_isOnline) {
+      // Fresh check — connectivity may have dropped since init or since the
+      // last search/add-to-cart, and checkout must never rely on a stale
+      // _isOnline from an earlier moment.
+      final wasOnline = _isOnline;
+      final isOnline = await _refreshIsOnline();
+      if (isOnline) {
         await widget.repository.placeOrder(paymentMethod: _paymentMethod);
         await _refreshCart();
       } else {
-        await widget.repository.placeOrderOffline({'items': _offlineCartItems});
+        // If connectivity just dropped (was online a moment ago), the sale
+        // lives in the online cart, not _offlineCartItems — queue that.
+        final items = wasOnline ? ((_cart?['items'] as List?) ?? const []) : _offlineCartItems;
+        await widget.repository.placeOrderOffline({'items': items});
         if (!mounted) return;
         setState(() => _offlineCartItems.clear());
       }

@@ -74,18 +74,56 @@ class FakePosRepository extends PosRepository {
         );
 
   int searchProductCallCount = 0;
+  int placeOrderCallCount = 0;
+  int placeOrderOfflineCallCount = 0;
+  Map<String, dynamic>? lastOfflineCart;
+  bool _hasCartItem = false;
 
   @override
   Future<List<PosProduct>> searchProduct(String query, {int page = 1, int limit = 20}) async {
     searchProductCallCount++;
-    return [];
+    return const [
+      PosProduct(
+        id: 1,
+        name: 'Test product',
+        code: '999999',
+        thumbnail: null,
+        unitPrice: 10,
+        currentStock: 5,
+        tax: 0,
+        taxModel: 'flat',
+        variation: null,
+      ),
+    ];
   }
 
   @override
-  Future<Map<String, dynamic>> getCart() async => {'items': []};
+  Future<Map<String, dynamic>> getCart() async =>
+      {'items': _hasCartItem ? [{'name': 'Test product', 'quantity': 1}] : []};
+
+  @override
+  Future<void> addToCart({required int productId, String? variant, int quantity = 1}) async {
+    _hasCartItem = true;
+  }
 
   @override
   Future<List<PosProduct>> searchProductOffline(String query) async => [];
+
+  @override
+  Future<Map<String, dynamic>> placeOrder({
+    String paymentMethod = 'cash_on_delivery',
+    double? paidAmount,
+    double changeAmount = 0,
+  }) async {
+    placeOrderCallCount++;
+    return {};
+  }
+
+  @override
+  Future<void> placeOrderOffline(Map<String, dynamic> cart, {double? paidAmount}) async {
+    placeOrderOfflineCallCount++;
+    lastOfflineCart = cart;
+  }
 }
 
 void main() {
@@ -153,6 +191,50 @@ void main() {
 
       expect(find.text('Наличные'), findsWidgets);
       expect(find.text('Карта (терминал)'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'when connectivity drops mid-session, checkout queues offline instead of calling online placeOrder',
+    (WidgetTester tester) async {
+      final repository = FakePosRepository();
+      final connectivitySource = FakeConnectivitySource([ConnectivityResult.wifi]);
+      final connectivityService = ConnectivityService(connectivitySource: connectivitySource);
+
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PosScreen(repository: repository, connectivityService: connectivityService),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Search and add a product to the cart while still online.
+      await tester.enterText(find.byType(TextField), '999999');
+      for (final digit in '999999'.split('')) {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
+      }
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(ListTile).first);
+      await tester.pumpAndSettle();
+
+      // The venue's wifi drops mid-session, after the screen's initial
+      // connectivity check — simulated via the fake's emit(), the same
+      // helper a real `onlineStream` subscriber would react to.
+      connectivitySource.emit([ConnectivityResult.none]);
+
+      await tester.tap(find.widgetWithText(ElevatedButton, 'Оформить заказ'));
+      await tester.pumpAndSettle();
+
+      expect(repository.placeOrderCallCount, 0);
+      expect(repository.placeOrderOfflineCallCount, 1);
     },
   );
 }
