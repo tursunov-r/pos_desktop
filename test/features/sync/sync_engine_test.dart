@@ -319,6 +319,32 @@ void main() {
     expect(rowB.syncedAt, isNotNull);
   });
 
+  test(
+      'start() does not let a catalog-refresh failure escape as an unhandled exception, and '
+      'keeps the outbox row that already synced marked as synced', () async {
+    await insertOutboxSale('action-1');
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {
+        'client_action_id': 'action-1',
+        'order_id': 101,
+        'lines': [
+          {'product_id': 1, 'variant': null, 'resulting_stock': 5},
+        ],
+      },
+    ];
+    // Outbox POST succeeds, then the post-drain catalog refresh fails
+    // (e.g. wifi drops again right after the sale synced).
+    adapter.failingPaths.add('/admin/products/offline-catalog');
+
+    await syncEngine.start();
+    connectivitySource.goOnline();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final row = (await db.select(db.outboxSale).get()).single;
+    expect(row.syncedAt, isNotNull);
+    expect(row.orderId, 101);
+  });
+
   test('pendingCount reflects unsynced rows across both outbox tables', () async {
     await insertOutboxSale('action-1');
     await db.into(db.outboxRevisionItem).insert(

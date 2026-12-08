@@ -55,9 +55,15 @@ class SyncEngine {
     try {
       await _drainSales();
       final warehouseIds = await _drainRevisionItems();
-      await _catalogSyncService.refreshProductCatalog();
-      for (final warehouseId in warehouseIds) {
-        await _catalogSyncService.refreshWarehouseCatalog(warehouseId);
+      try {
+        await _catalogSyncService.refreshProductCatalog();
+        for (final warehouseId in warehouseIds) {
+          await _catalogSyncService.refreshWarehouseCatalog(warehouseId);
+        }
+      } catch (_) {
+        // Catalog refresh is best-effort: the outbox rows above are already
+        // confirmed synced, a transient refresh failure just means stale
+        // local catalog data until the next online transition retries it.
       }
     } finally {
       _draining = false;
