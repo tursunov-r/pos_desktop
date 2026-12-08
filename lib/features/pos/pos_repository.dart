@@ -1,3 +1,9 @@
+import 'dart:convert';
+
+import 'package:drift/drift.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
 
 /// A product row as returned by `GET /admin/pos/search-product` — mirrors
@@ -39,12 +45,15 @@ class PosProduct {
 }
 
 /// Thin wrapper over the existing `/admin/pos/*` REST endpoints (the same
-/// ones the real Vue admin's POS page calls) — online path only. The
-/// offline path (Task 16) lives elsewhere and doesn't go through this class.
+/// ones the real Vue admin's POS page calls) for the online path, plus the
+/// offline path's local `ProductCache` search and `OutboxSale` queueing.
 class PosRepository {
-  PosRepository({required ApiClient apiClient}) : _apiClient = apiClient;
+  PosRepository({required ApiClient apiClient, AppDatabase? db})
+      : _apiClient = apiClient,
+        _db = db;
 
   final ApiClient _apiClient;
+  final AppDatabase? _db;
 
   Future<List<PosProduct>> searchProduct(String query, {int page = 1, int limit = 20}) async {
     final response = await _apiClient.get<Map<String, dynamic>>(
@@ -91,5 +100,51 @@ class PosRepository {
       },
     );
     return response.data!;
+  }
+
+  /// Local-cache search used when offline: exact `code` match first (barcode
+  /// scans are exact), falling back to a case-insensitive `name`/`code` LIKE
+  /// for manual text search. Does not apply any eligibility filtering beyond
+  /// what's already in `ProductCache` — that cache is only ever populated
+  /// from the already-filtered offline-catalog endpoint (Task 14), so this
+  /// method trusts it as-is.
+  Future<List<PosProduct>> searchProductOffline(String query) async {
+    final db = _db!;
+    final exactMatches = await (db.select(db.productCache)
+          ..where((t) => t.code.equals(query)))
+        .get();
+    final rows = exactMatches.isNotEmpty
+        ? exactMatches
+        : await (db.select(db.productCache)
+              ..where((t) => t.name.like('%$query%') | t.code.like('%$query%')))
+            .get();
+    return rows.map(_posProductFromCacheRow).toList();
+  }
+
+  PosProduct _posProductFromCacheRow(ProductCacheData row) => PosProduct(
+        id: row.productId,
+        name: row.name,
+        code: row.code,
+        thumbnail: null,
+        unitPrice: row.unitPrice,
+        currentStock: row.currentStock,
+        tax: row.tax,
+        taxModel: row.taxModel,
+        variation: row.variation,
+      );
+
+  /// Queues a sale made while offline: writes exactly one `OutboxSale` row
+  /// with a fresh idempotency key. Does not touch `ProductCache.currentStock`
+  /// — the cache's displayed stock is informational only until a real sync
+  /// reconciles it.
+  Future<void> placeOrderOffline(Map<String, dynamic> cart, {double? paidAmount}) async {
+    final db = _db!;
+    await db.into(db.outboxSale).insert(
+          OutboxSaleCompanion.insert(
+            clientActionId: const Uuid().v4(),
+            payloadJson: jsonEncode({'cart': cart, 'paid_amount': paidAmount}),
+            createdAt: DateTime.now(),
+          ),
+        );
   }
 }
