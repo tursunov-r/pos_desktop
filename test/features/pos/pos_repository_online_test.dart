@@ -113,4 +113,53 @@ void main() {
     expect(products.single.taxModel, 'percent');
     expect(products.single.variation, isNull);
   });
+
+  test('addToCart() calls POST /admin/pos/add-to-cart with product id, variant and quantity', () async {
+    final fake = _apiClientReturning({});
+    final repository = PosRepository(apiClient: fake.client);
+
+    await repository.addToCart(productId: 7, variant: 'red', quantity: 3);
+
+    expect(fake.adapter.lastRequest!.path, '/admin/pos/add-to-cart');
+    expect(fake.adapter.lastRequest!.method, 'POST');
+    expect(fake.adapter.lastRequest!.data, {
+      'product_id': 7,
+      'variant': 'red',
+      'quantity': 3,
+    });
+  });
+
+  test('getCart() calls GET /admin/pos/cart and returns the response body', () async {
+    final fake = _apiClientReturning({
+      'items': [],
+      'total': 0,
+    });
+    final repository = PosRepository(apiClient: fake.client);
+
+    final cart = await repository.getCart();
+
+    expect(fake.adapter.lastRequest!.path, '/admin/pos/cart');
+    expect(fake.adapter.lastRequest!.method, 'GET');
+    expect(cart, {'items': [], 'total': 0});
+  });
+
+  test('placeOrder() calls POST /admin/pos/order/order-place with payment details', () async {
+    final fake = _apiClientReturning({'order_id': 123});
+    final repository = PosRepository(apiClient: fake.client);
+
+    final result = await repository.placeOrder(
+      paymentMethod: 'card_terminal',
+      paidAmount: 50.0,
+      changeAmount: 5.0,
+    );
+
+    expect(fake.adapter.lastRequest!.path, '/admin/pos/order/order-place');
+    expect(fake.adapter.lastRequest!.method, 'POST');
+    expect(fake.adapter.lastRequest!.data, {
+      'payment_method': 'card_terminal',
+      'paid_amount': 50.0,
+      'change_amount': 5.0,
+    });
+    expect(result, {'order_id': 123});
+  });
 }

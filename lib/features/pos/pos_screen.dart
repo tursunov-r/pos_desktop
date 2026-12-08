@@ -74,19 +74,23 @@ class _PosScreenState extends State<PosScreen> {
     });
     try {
       final results = await widget.repository.searchProduct(query);
+      if (!mounted) return;
       setState(() => _searchResults = results);
     } catch (_) {
+      if (!mounted) return;
       setState(() => _errorMessage = 'Поиск товара не удался');
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
   Future<void> _refreshCart() async {
     try {
       final cart = await widget.repository.getCart();
+      if (!mounted) return;
       setState(() => _cart = cart);
     } catch (_) {
+      if (!mounted) return;
       setState(() => _errorMessage = 'Не удалось загрузить корзину');
     }
   }
@@ -97,9 +101,10 @@ class _PosScreenState extends State<PosScreen> {
       await widget.repository.addToCart(productId: product.id);
       await _refreshCart();
     } catch (_) {
+      if (!mounted) return;
       setState(() => _errorMessage = 'Не удалось добавить товар в корзину');
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -108,14 +113,16 @@ class _PosScreenState extends State<PosScreen> {
     try {
       await widget.repository.placeOrder(paymentMethod: _paymentMethod);
       await _refreshCart();
+      if (!mounted) return;
       setState(() {
         _searchResults = [];
         _searchController.clear();
       });
     } catch (_) {
+      if (!mounted) return;
       setState(() => _errorMessage = 'Не удалось оформить заказ');
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -144,7 +151,6 @@ class _PosScreenState extends State<PosScreen> {
                         labelText: 'Поиск товара / штрих-код',
                         prefixIcon: Icon(Icons.search),
                       ),
-                      onSubmitted: _searchProduct,
                     ),
                   ),
                   if (_isLoading) const LinearProgressIndicator(),
