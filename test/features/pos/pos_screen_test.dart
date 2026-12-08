@@ -97,9 +97,17 @@ class FakePosRepository extends PosRepository {
     ];
   }
 
+  // Shaped like the real GET /admin/pos/cart response (backend
+  // pos_service.py's _build_cart_item_dict): 'price'/'product_name', not
+  // 'unit_price'/'name'.
   @override
-  Future<Map<String, dynamic>> getCart() async =>
-      {'items': _hasCartItem ? [{'name': 'Test product', 'quantity': 1}] : []};
+  Future<Map<String, dynamic>> getCart() async => {
+        'items': _hasCartItem
+            ? [
+                {'product_id': 1, 'product_name': 'Test product', 'price': 10.0, 'quantity': 1},
+              ]
+            : [],
+      };
 
   @override
   Future<void> addToCart({required int productId, String? variant, int quantity = 1}) async {
@@ -235,6 +243,18 @@ void main() {
 
       expect(repository.placeOrderCallCount, 0);
       expect(repository.placeOrderOfflineCallCount, 1);
+
+      // The queued items must be normalized to the offline cart item shape
+      // ('unit_price'/'name') the sync engine expects — passing the server
+      // cart's raw 'price'/'product_name' keys through unnormalized is what
+      // sent a null price to the backend and poisoned the whole outbox batch.
+      final items = repository.lastOfflineCart!['items'] as List;
+      expect(items.single, {
+        'product_id': 1,
+        'name': 'Test product',
+        'quantity': 1,
+        'unit_price': 10.0,
+      });
     },
   );
 }

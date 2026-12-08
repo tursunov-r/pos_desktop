@@ -167,8 +167,15 @@ class _PosScreenState extends State<PosScreen> {
         await _refreshCart();
       } else {
         // If connectivity just dropped (was online a moment ago), the sale
-        // lives in the online cart, not _offlineCartItems — queue that.
-        final items = wasOnline ? ((_cart?['items'] as List?) ?? const []) : _offlineCartItems;
+        // lives in the online cart, not _offlineCartItems — queue that, but
+        // normalized to the offline cart item shape first: the server
+        // cart's items use 'price'/'product_name' (see backend
+        // pos_service.py's _build_cart_item_dict), not 'unit_price'/'name'
+        // that _saleToSyncAction expects, so passing them through as-is
+        // would sync a null price.
+        final items = wasOnline
+            ? _normalizeServerCartItems((_cart?['items'] as List?) ?? const [])
+            : _offlineCartItems;
         await widget.repository.placeOrderOffline({'items': items});
         if (!mounted) return;
         setState(() => _offlineCartItems.clear());
@@ -184,6 +191,21 @@ class _PosScreenState extends State<PosScreen> {
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  /// Maps server cart items (GET /admin/pos/cart shape) to the same shape
+  /// the offline cart already uses, so `SyncEngine._saleToSyncAction` finds
+  /// the keys it expects regardless of which path queued the sale.
+  List<Map<String, dynamic>> _normalizeServerCartItems(List items) {
+    return items.map((rawItem) {
+      final item = rawItem as Map<String, dynamic>;
+      return {
+        'product_id': item['product_id'],
+        'name': item['product_name'],
+        'quantity': item['quantity'],
+        'unit_price': item['price'],
+      };
+    }).toList();
   }
 
   @override
