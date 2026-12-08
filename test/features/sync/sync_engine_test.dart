@@ -364,4 +364,12 @@ void main() {
 
     expect(counts.last, 2);
   });
+
+  test('pendingCount returns the same stream instance on every access', () {
+    expect(identical(syncEngine.pendingCount, syncEngine.pendingCount), isTrue);
+  });
+
+  test('needsAttentionCount returns the same stream instance on every access', () {
+    expect(identical(syncEngine.needsAttentionCount, syncEngine.needsAttentionCount), isTrue);
+  });
 }

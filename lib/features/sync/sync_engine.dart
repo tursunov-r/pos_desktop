@@ -31,10 +31,14 @@ class SyncEngine {
   bool _draining = false;
 
   /// Total unsynced rows across both outbox tables.
-  Stream<int> get pendingCount => _combineCounts(_unsyncedSalesCount(), _unsyncedRevisionItemsCount());
+  ///
+  /// Cached as a single stream instance (not rebuilt per access) so widgets
+  /// like `StreamBuilder` see a stable stream identity across rebuilds and
+  /// don't tear down/re-subscribe the underlying drift watch query.
+  late final Stream<int> pendingCount = _combineCounts(_unsyncedSalesCount(), _unsyncedRevisionItemsCount());
 
   /// Synced sales that the server flagged as having gone stock-negative.
-  Stream<int> get needsAttentionCount =>
+  late final Stream<int> needsAttentionCount =
       (_db.select(_db.outboxSale)..where((t) => t.needsAttention.equals(true)))
           .watch()
           .map((rows) => rows.length);
