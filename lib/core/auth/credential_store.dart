@@ -16,8 +16,12 @@ abstract class SecureStorageLike {
   Future<void> deleteAll();
 }
 
-class _FlutterSecureStorageAdapter implements SecureStorageLike {
-  _FlutterSecureStorageAdapter(this._storage);
+/// The real [FlutterSecureStorage]-backed [SecureStorageLike] — exported
+/// (not file-private) so other device-local-settings stores (e.g.
+/// `ReceiptPrinterService`) can reuse the same default without duplicating
+/// this adapter.
+class FlutterSecureStorageAdapter implements SecureStorageLike {
+  FlutterSecureStorageAdapter(this._storage);
 
   final FlutterSecureStorage _storage;
 
@@ -47,7 +51,7 @@ class CredentialStore {
     this.iterations = Argon2Parameters.DEFAULT_ITERATIONS,
     this.memoryPowerOf2 = Argon2Parameters.DEFAULT_MEMORY_COST,
   }) : _storage =
-            secureStorage ?? _FlutterSecureStorageAdapter(FlutterSecureStorage());
+            secureStorage ?? FlutterSecureStorageAdapter(FlutterSecureStorage());
 
   final SecureStorageLike _storage;
   final int iterations;

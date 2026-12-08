@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/barcode/barcode_wedge_listener.dart';
 import '../../core/connectivity/connectivity_service.dart';
+import '../receipt/receipt_data.dart';
+import '../receipt/receipt_printer_service.dart';
 import 'pos_repository.dart';
 
 /// Payment methods accepted by `POST /admin/pos/order/order-place`
@@ -21,10 +23,16 @@ const _paymentMethods = <String, String>{
 /// `ProductCache`, the cart is held in memory, and checkout queues an
 /// `OutboxSale` via [PosRepository.placeOrderOffline] instead.
 class PosScreen extends StatefulWidget {
-  const PosScreen({super.key, required this.repository, required this.connectivityService});
+  const PosScreen({
+    super.key,
+    required this.repository,
+    required this.connectivityService,
+    required this.receiptPrinterService,
+  });
 
   final PosRepository repository;
   final ConnectivityService connectivityService;
+  final ReceiptPrinterService receiptPrinterService;
 
   @override
   State<PosScreen> createState() => _PosScreenState();
@@ -165,20 +173,46 @@ class _PosScreenState extends State<PosScreen> {
       // _isOnline from an earlier moment.
       final wasOnline = _isOnline;
       final isOnline = await _refreshIsOnline();
+      // Snapshot the cart's own data for the receipt BEFORE placing the
+      // order — the online branch's _refreshCart() below reloads _cart as
+      // the now-empty server cart, which would otherwise be what the
+      // receipt sees.
+      final cartSnapshot = _cart;
+      final offlineItemsSnapshot = List<Map<String, dynamic>>.from(_offlineCartItems);
+
       if (isOnline) {
+        Map<String, dynamic> result;
+        double cashAmount = _cartTotal;
+        double cardAmount = 0;
+        double? changeAmount;
         if (_paymentMethod == 'mixed') {
           final received = double.tryParse(_mixedCashController.text) ?? 0;
           final total = _cartTotal;
-          await widget.repository.placeOrder(
+          cashAmount = _mixedCashAmount(received, total);
+          cardAmount = total - cashAmount;
+          changeAmount = _mixedChangeAmount(received, total);
+          result = await widget.repository.placeOrder(
             paymentMethod: 'mixed',
             paidAmount: received,
-            changeAmount: _mixedChangeAmount(received, total),
-            cashAmount: _mixedCashAmount(received, total),
+            changeAmount: changeAmount,
+            cashAmount: cashAmount,
           );
         } else {
-          await widget.repository.placeOrder(paymentMethod: _paymentMethod);
+          result = await widget.repository.placeOrder(paymentMethod: _paymentMethod);
+          if (_paymentMethod == 'card_terminal') {
+            cashAmount = 0;
+            cardAmount = _cartTotal;
+          }
         }
         await _refreshCart();
+        await _printReceiptForSale(
+          cartSnapshot: cartSnapshot,
+          paymentMethod: _paymentMethod,
+          cashAmount: cashAmount,
+          cardAmount: cardAmount,
+          changeAmount: changeAmount,
+          receiptNumber: (result['order'] as Map<String, dynamic>?)?['id']?.toString() ?? 'б/н',
+        );
       } else {
         // If connectivity just dropped (was online a moment ago), the sale
         // lives in the online cart, not _offlineCartItems — queue that, but
@@ -188,11 +222,21 @@ class _PosScreenState extends State<PosScreen> {
         // that _saleToSyncAction expects, so passing them through as-is
         // would sync a null price.
         final items = wasOnline
-            ? _normalizeServerCartItems((_cart?['items'] as List?) ?? const [])
-            : _offlineCartItems;
+            ? _normalizeServerCartItems((cartSnapshot?['items'] as List?) ?? const [])
+            : offlineItemsSnapshot;
         await widget.repository.placeOrderOffline({'items': items});
         if (!mounted) return;
         setState(() => _offlineCartItems.clear());
+        // Offline sales are cash-only by design (Task 16) — there's no
+        // real order id yet, since nothing has synced to the server.
+        await _printReceiptForSale(
+          cartSnapshot: wasOnline ? cartSnapshot : null,
+          offlineItems: wasOnline ? null : offlineItemsSnapshot,
+          paymentMethod: 'cash_on_delivery',
+          cashAmount: wasOnline ? (cartSnapshot?['total'] as num?)?.toDouble() ?? 0 : _offlineItemsTotal(offlineItemsSnapshot),
+          cardAmount: 0,
+          receiptNumber: 'офлайн-${DateTime.now().millisecondsSinceEpoch}',
+        );
       }
       if (!mounted) return;
       setState(() {
@@ -208,6 +252,67 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   double get _cartTotal => (_cart?['total'] as num?)?.toDouble() ?? 0;
+
+  double _offlineItemsTotal(List<Map<String, dynamic>> items) => items.fold(
+        0,
+        (sum, item) => sum + (item['unit_price'] as num).toDouble() * (item['quantity'] as num).toInt(),
+      );
+
+  /// Builds the receipt lines from whichever snapshot the sale actually
+  /// used (server cart or the in-memory offline cart) and sends it to the
+  /// printer — a printing failure is swallowed by
+  /// [ReceiptPrinterService.printReceipt] itself and must never surface as
+  /// a checkout error, since the sale is already placed/queued by now.
+  Future<void> _printReceiptForSale({
+    Map<String, dynamic>? cartSnapshot,
+    List<Map<String, dynamic>>? offlineItems,
+    required String paymentMethod,
+    required double cashAmount,
+    required double cardAmount,
+    double? changeAmount,
+    required String receiptNumber,
+  }) async {
+    final List<ReceiptLine> lines;
+    double discount = 0;
+    double total;
+    if (cartSnapshot != null) {
+      final items = (cartSnapshot['items'] as List?) ?? const [];
+      lines = items
+          .map((raw) => raw as Map<String, dynamic>)
+          .map((item) => ReceiptLine(
+                name: item['product_name']?.toString() ?? '',
+                quantity: (item['quantity'] as num).toInt(),
+                unitPrice: (item['price'] as num).toDouble(),
+              ))
+          .toList();
+      discount = ((cartSnapshot['item_discount'] as num?)?.toDouble() ?? 0) +
+          ((cartSnapshot['ext_discount'] as num?)?.toDouble() ?? 0) +
+          ((cartSnapshot['coupon_discount'] as num?)?.toDouble() ?? 0);
+      total = (cartSnapshot['total'] as num?)?.toDouble() ?? (cashAmount + cardAmount);
+    } else {
+      final items = offlineItems ?? const [];
+      lines = items
+          .map((item) => ReceiptLine(
+                name: item['name']?.toString() ?? '',
+                quantity: (item['quantity'] as num).toInt(),
+                unitPrice: (item['unit_price'] as num).toDouble(),
+              ))
+          .toList();
+      total = cashAmount + cardAmount;
+    }
+    if (lines.isEmpty) return;
+
+    await widget.receiptPrinterService.printReceipt(
+      items: lines,
+      discount: discount,
+      total: total,
+      paymentMethod: paymentMethod,
+      cashAmount: cashAmount,
+      cardAmount: cardAmount,
+      changeAmount: changeAmount,
+      receiptNumber: receiptNumber,
+    );
+  }
 
   /// How much of the total `received` covers in cash: everything up to the
   /// total, the rest (if any) is charged to card.

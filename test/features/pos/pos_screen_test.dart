@@ -8,8 +8,10 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
+import 'package:pos_desktop/core/printer/printer_backend.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
+import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 
 /// Fake implementation of [ConnectivitySource] for tests — avoids touching
 /// the real connectivity_plus platform channel. Mirrors the pattern used in
@@ -56,6 +58,26 @@ class FakeSecureStorage implements SecureStorageLike {
   @override
   Future<void> deleteAll() async => _data.clear();
 }
+
+/// Minimal fake — no test here configures a printer, so printReceipt()
+/// always short-circuits to "nothing configured" without ever reaching
+/// this backend; it only exists to satisfy PosScreen's constructor.
+class FakePrinterBackend implements PrinterBackend {
+  @override
+  List<Printer> listPrinters() => const [];
+
+  @override
+  Future<bool> printRaw(String printerName, Uint8List data, {String docName = 'Receipt'}) async => true;
+}
+
+ReceiptPrinterService _fakeReceiptPrinterService() => ReceiptPrinterService(
+      apiClient: ApiClient(
+        dio: Dio(),
+        credentialStore: CredentialStore(secureStorage: FakeSecureStorage(), iterations: 1, memoryPowerOf2: 8),
+      ),
+      secureStorage: FakeSecureStorage(),
+      printerBackend: FakePrinterBackend(),
+    );
 
 /// Hand-written fake repository (no mocking library in this repo) that
 /// records how many times [searchProduct] is called — used to prove a
@@ -161,7 +183,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService),
+          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
         ),
       );
       await tester.pumpAndSettle();
@@ -199,7 +221,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService),
+          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
         ),
       );
       await tester.pumpAndSettle();
@@ -224,7 +246,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService),
+          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
         ),
       );
       await tester.pumpAndSettle();
@@ -281,7 +303,7 @@ void main() {
 
       await tester.pumpWidget(
         MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService),
+          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
         ),
       );
       await tester.pumpAndSettle();

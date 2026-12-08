@@ -7,6 +7,8 @@ import 'package:pos_desktop/core/nav/permission_filter.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
+import 'package:pos_desktop/features/printer_settings/printer_settings_dialog.dart';
+import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/needs_attention_banner.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
 
@@ -24,6 +26,7 @@ class NavShell extends StatefulWidget {
     required this.connectivityService,
     required this.syncEngine,
     required this.authRepository,
+    required this.receiptPrinterService,
     required this.onLoggedOut,
   });
 
@@ -33,6 +36,7 @@ class NavShell extends StatefulWidget {
   final ConnectivityService connectivityService;
   final SyncEngine syncEngine;
   final AuthRepository authRepository;
+  final ReceiptPrinterService receiptPrinterService;
 
   /// Signals the composition root (`main.dart`'s `_MyAppState`) to drop back
   /// to the login screen after a successful logout — `NavShell` has no
@@ -117,6 +121,11 @@ class _NavShellState extends State<NavShell> {
       title: const Text('POS'),
       actions: [
         IconButton(
+          icon: const Icon(Icons.print),
+          tooltip: 'Настройки принтера',
+          onPressed: _openPrinterSettings,
+        ),
+        IconButton(
           icon: const Icon(Icons.logout),
           tooltip: 'Выйти',
           onPressed: _logout,
@@ -127,12 +136,20 @@ class _NavShellState extends State<NavShell> {
 
   Future<void> _logout() => performLogout(widget.authRepository, widget.onLoggedOut);
 
+  void _openPrinterSettings() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => PrinterSettingsDialog(receiptPrinterService: widget.receiptPrinterService),
+    );
+  }
+
   Widget _screenFor(NavEntry entry) {
     switch (entry.name) {
       case 'pos':
         return PosScreen(
           repository: PosRepository(apiClient: widget.apiClient, db: widget.db),
           connectivityService: widget.connectivityService,
+          receiptPrinterService: widget.receiptPrinterService,
         );
       case 'inventory_revision':
         // No revision-creation/selection UI exists in this plan (Tasks 17/18

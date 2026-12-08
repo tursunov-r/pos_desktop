@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -13,6 +14,7 @@ import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/features/auth/login_screen.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
 import 'package:pos_desktop/features/nav/nav_shell.dart';
+import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
 
 // Placeholder — the real backend URL needs real configuration (per
@@ -55,6 +57,8 @@ class _MyAppState extends State<MyApp> {
     db: _db,
     catalogSyncService: _catalogSyncService,
   );
+  late final ReceiptPrinterService _receiptPrinterService =
+      ReceiptPrinterService(apiClient: _apiClient);
 
   List<String>? _permissions;
 
@@ -67,6 +71,10 @@ class _MyAppState extends State<MyApp> {
       _apiClient.setAccessToken(result.accessToken!);
     }
     await _syncEngine.start();
+    // Best-effort — a failed refresh just means the receipt printer falls
+    // back to its last cached shop name/paper-width list (or the [58, 80]
+    // default on a brand-new device), never blocks login.
+    unawaited(_receiptPrinterService.refreshShopConfig());
     setState(() => _permissions = result.permissions ?? []);
   }
 
@@ -95,6 +103,7 @@ class _MyAppState extends State<MyApp> {
               connectivityService: _connectivityService,
               syncEngine: _syncEngine,
               authRepository: _authRepository,
+              receiptPrinterService: _receiptPrinterService,
               onLoggedOut: _onLoggedOut,
             ),
     );

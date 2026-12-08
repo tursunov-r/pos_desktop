@@ -693,6 +693,14 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.5.3"
+  printing_ffi:
+    dependency: "direct main"
+    description:
+      name: printing_ffi
+      sha256: "39355d3a137ef794922ffe7756d1377e2ff298371e23f6d8c5eb0de60fb175be"
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.0.11"
   process:
     dependency: transitive
     description:
