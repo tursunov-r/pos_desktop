@@ -2,24 +2,28 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/barcode/barcode_wedge_listener.dart';
+import '../../core/connectivity/connectivity_service.dart';
 import 'pos_repository.dart';
 
 /// Payment methods accepted by `POST /admin/pos/order/order-place`
-/// (`PosPlaceOrderRequest.payment_method`). Online path only — the offline
-/// path (Task 16) restricts this to cash.
+/// (`PosPlaceOrderRequest.payment_method`). When offline, the picker is
+/// restricted to cash (`cash_on_delivery`) — a card-terminal charge needs
+/// connectivity.
 const _paymentMethods = <String, String>{
   'cash_on_delivery': 'Наличные',
   'card_terminal': 'Карта (терминал)',
 };
 
-/// The POS screen's online path: search/scan a product, add it to the
-/// server-side cart, then place the order through the same `/admin/pos/*`
-/// endpoints the real Vue admin's POS page uses. The offline path (Task 16)
-/// is a separate, not-yet-built code path.
+/// The POS screen: search/scan a product then place the order. Online, this
+/// goes through the server-side cart and the real `/admin/pos/*` endpoints
+/// the Vue admin's POS page uses. Offline, search reads the local
+/// `ProductCache`, the cart is held in memory, and checkout queues an
+/// `OutboxSale` via [PosRepository.placeOrderOffline] instead.
 class PosScreen extends StatefulWidget {
-  const PosScreen({super.key, required this.repository});
+  const PosScreen({super.key, required this.repository, required this.connectivityService});
 
   final PosRepository repository;
+  final ConnectivityService connectivityService;
 
   @override
   State<PosScreen> createState() => _PosScreenState();
@@ -32,15 +36,17 @@ class _PosScreenState extends State<PosScreen> {
 
   List<PosProduct> _searchResults = [];
   Map<String, dynamic>? _cart;
+  final List<Map<String, dynamic>> _offlineCartItems = [];
   String _paymentMethod = _paymentMethods.keys.first;
   bool _isLoading = false;
+  bool _isOnline = true;
   String? _errorMessage;
 
   @override
   void initState() {
     super.initState();
     _wedgeListener = BarcodeWedgeListener(onCode: _onScannedCode);
-    _refreshCart();
+    _refreshConnectivityAndCart();
   }
 
   @override
@@ -49,6 +55,16 @@ class _PosScreenState extends State<PosScreen> {
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshConnectivityAndCart() async {
+    final isOnline = await widget.connectivityService.isOnlineNow();
+    if (!mounted) return;
+    setState(() {
+      _isOnline = isOnline;
+      if (!isOnline) _paymentMethod = 'cash_on_delivery';
+    });
+    if (isOnline) await _refreshCart();
   }
 
   void _onKeyEvent(KeyEvent event) {
@@ -73,7 +89,9 @@ class _PosScreenState extends State<PosScreen> {
       _errorMessage = null;
     });
     try {
-      final results = await widget.repository.searchProduct(query);
+      final results = _isOnline
+          ? await widget.repository.searchProduct(query)
+          : await widget.repository.searchProductOffline(query);
       if (!mounted) return;
       setState(() => _searchResults = results);
     } catch (_) {
@@ -96,6 +114,24 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   Future<void> _addToCart(PosProduct product) async {
+    if (!_isOnline) {
+      setState(() {
+        final existingIndex =
+            _offlineCartItems.indexWhere((item) => item['product_id'] == product.id);
+        if (existingIndex == -1) {
+          _offlineCartItems.add({
+            'product_id': product.id,
+            'name': product.name,
+            'quantity': 1,
+            'unit_price': product.unitPrice,
+          });
+        } else {
+          final item = _offlineCartItems[existingIndex];
+          item['quantity'] = (item['quantity'] as int) + 1;
+        }
+      });
+      return;
+    }
     setState(() => _isLoading = true);
     try {
       await widget.repository.addToCart(productId: product.id);
@@ -111,8 +147,14 @@ class _PosScreenState extends State<PosScreen> {
   Future<void> _placeOrder() async {
     setState(() => _isLoading = true);
     try {
-      await widget.repository.placeOrder(paymentMethod: _paymentMethod);
-      await _refreshCart();
+      if (_isOnline) {
+        await widget.repository.placeOrder(paymentMethod: _paymentMethod);
+        await _refreshCart();
+      } else {
+        await widget.repository.placeOrderOffline({'items': _offlineCartItems});
+        if (!mounted) return;
+        setState(() => _offlineCartItems.clear());
+      }
       if (!mounted) return;
       setState(() {
         _searchResults = [];
@@ -128,7 +170,10 @@ class _PosScreenState extends State<PosScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final items = (_cart?['items'] as List?) ?? const [];
+    final items = _isOnline ? ((_cart?['items'] as List?) ?? const []) : _offlineCartItems;
+    final availablePaymentMethods = _isOnline
+        ? _paymentMethods
+        : {'cash_on_delivery': _paymentMethods['cash_on_delivery']!};
 
     return Scaffold(
       body: Padding(
@@ -198,7 +243,7 @@ class _PosScreenState extends State<PosScreen> {
                   DropdownButton<String>(
                     value: _paymentMethod,
                     items: [
-                      for (final entry in _paymentMethods.entries)
+                      for (final entry in availablePaymentMethods.entries)
                         DropdownMenuItem(value: entry.key, child: Text(entry.value)),
                     ],
                     onChanged: (value) {

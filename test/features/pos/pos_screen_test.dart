@@ -1,11 +1,36 @@
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
+import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
+
+/// Fake implementation of [ConnectivitySource] for tests — avoids touching
+/// the real connectivity_plus platform channel. Mirrors the pattern used in
+/// test/core/connectivity/connectivity_service_test.dart.
+class FakeConnectivitySource implements ConnectivitySource {
+  FakeConnectivitySource(this._initial);
+
+  List<ConnectivityResult> _initial;
+  final _controller = StreamController<List<ConnectivityResult>>.broadcast();
+
+  @override
+  Future<List<ConnectivityResult>> checkConnectivity() async => _initial;
+
+  @override
+  Stream<List<ConnectivityResult>> get onConnectivityChanged => _controller.stream;
+
+  void emit(List<ConnectivityResult> result) {
+    _initial = result;
+    _controller.add(result);
+  }
+}
 
 /// Minimal in-memory [SecureStorageLike] — only needed to satisfy
 /// [CredentialStore]'s constructor; the fake repository below never reaches
@@ -58,6 +83,9 @@ class FakePosRepository extends PosRepository {
 
   @override
   Future<Map<String, dynamic>> getCart() async => {'items': []};
+
+  @override
+  Future<List<PosProduct>> searchProductOffline(String query) async => [];
 }
 
 void main() {
@@ -65,6 +93,9 @@ void main() {
     'typing a query and pressing Enter once calls searchProduct exactly once',
     (WidgetTester tester) async {
       final repository = FakePosRepository();
+      final connectivityService = ConnectivityService(
+        connectivitySource: FakeConnectivitySource([ConnectivityResult.wifi]),
+      );
 
       // The cart panel's payment-method dropdown overflows at the default
       // test surface size — unrelated to what this test checks — so use a
@@ -72,7 +103,11 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(1400, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
 
-      await tester.pumpWidget(MaterialApp(home: PosScreen(repository: repository)));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PosScreen(repository: repository, connectivityService: connectivityService),
+        ),
+      );
       await tester.pumpAndSettle();
 
       // Mirrors a single real keypress sequence: on desktop, each character
@@ -92,6 +127,32 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(repository.searchProductCallCount, 1);
+    },
+  );
+
+  testWidgets(
+    'when offline, the payment-method picker shows only the cash option',
+    (WidgetTester tester) async {
+      final repository = FakePosRepository();
+      final connectivityService = ConnectivityService(
+        connectivitySource: FakeConnectivitySource([ConnectivityResult.none]),
+      );
+
+      await tester.binding.setSurfaceSize(const Size(1400, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PosScreen(repository: repository, connectivityService: connectivityService),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byType(DropdownButton<String>));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Наличные'), findsWidgets);
+      expect(find.text('Карта (терминал)'), findsNothing);
     },
   );
 }
