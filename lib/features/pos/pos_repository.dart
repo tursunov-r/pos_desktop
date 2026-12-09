@@ -138,6 +138,36 @@ class PosRepository {
         variation: row.variation,
       );
 
+  /// `GET /admin/pos/returns/receipt/{orderId}` - a receipt (the order id
+  /// IS the receipt number) with every line's remaining returnable qty.
+  Future<Map<String, dynamic>> findReceipt(int orderId) async {
+    final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/returns/receipt/$orderId');
+    return response.data!;
+  }
+
+  /// `GET /admin/pos/returns/search-product` - every receipt containing a
+  /// product matching `query`, so a return can start from "which receipts
+  /// had this item" instead of a known receipt number.
+  Future<List<Map<String, dynamic>>> searchReceiptsByProduct(String query) async {
+    final response = await _apiClient.get<Map<String, dynamic>>(
+      '/admin/pos/returns/search-product',
+      queryParameters: {'search': query},
+    );
+    return (response.data!['receipts'] as List).cast<Map<String, dynamic>>();
+  }
+
+  /// `POST /admin/pos/returns/process` - returns the whole order (`items`
+  /// null/empty) or just the listed `{order_detail_id, quantity}` lines;
+  /// restocks the selling warehouse and reverses the cash share of the
+  /// refund server-side.
+  Future<Map<String, dynamic>> processReturn(int orderId, List<Map<String, dynamic>>? items) async {
+    final response = await _apiClient.post<Map<String, dynamic>>(
+      '/admin/pos/returns/process',
+      data: {'order_id': orderId, 'items': ?items},
+    );
+    return response.data!;
+  }
+
   /// Queues a sale made while offline: writes exactly one `OutboxSale` row
   /// with a fresh idempotency key. Does not touch `ProductCache.currentStock`
   /// — the cache's displayed stock is informational only until a real sync

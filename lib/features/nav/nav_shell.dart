@@ -6,6 +6,7 @@ import 'package:pos_desktop/core/nav/nav_config.dart';
 import 'package:pos_desktop/core/nav/permission_filter.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
+import 'package:pos_desktop/features/pos/pos_return_dialog.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
 import 'package:pos_desktop/features/printer_settings/printer_settings_dialog.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
@@ -121,6 +122,11 @@ class _NavShellState extends State<NavShell> {
       title: const Text('POS'),
       actions: [
         IconButton(
+          icon: const Icon(Icons.assignment_return),
+          tooltip: 'Возврат',
+          onPressed: _openReturnDialog,
+        ),
+        IconButton(
           icon: const Icon(Icons.print),
           tooltip: 'Настройки принтера',
           onPressed: _openPrinterSettings,
@@ -135,6 +141,15 @@ class _NavShellState extends State<NavShell> {
   }
 
   Future<void> _logout() => performLogout(widget.authRepository, widget.onLoggedOut);
+
+  void _openReturnDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (context) => PosReturnDialog(
+        repository: PosRepository(apiClient: widget.apiClient, db: widget.db),
+      ),
+    );
+  }
 
   void _openPrinterSettings() {
     showDialog<void>(
