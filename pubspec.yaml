@@ -44,6 +44,7 @@ dependencies:
   printing_ffi: ^0.0.11
   argon2: ^1.0.1
   path_provider: ^2.1.6
+  window_manager: ^0.7.2
 
 dev_dependencies:
   flutter_test:
@@ -69,6 +70,20 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  assets:
+    - assets/logo.png
+  fonts:
+    - family: TitilliumWeb
+      fonts:
+        - asset: assets/font/titillium_web/TitilliumWeb-Regular.ttf
+          weight: 400
+        - asset: assets/font/titillium_web/TitilliumWeb-Italic.ttf
+          weight: 400
+          style: italic
+        - asset: assets/font/titillium_web/TitilliumWeb-SemiBold.ttf
+          weight: 600
+        - asset: assets/font/titillium_web/TitilliumWeb-Bold.ttf
+          weight: 700
 
   # To add assets to your application, add an assets section, like this:
   # assets:

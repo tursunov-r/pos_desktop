@@ -79,6 +79,22 @@ class CredentialStore {
     await _storage.write(key: _refreshTokenKey, value: refreshToken);
   }
 
+  /// Switches the active session to an admin who logged in via PIN rather
+  /// than password - there's no plaintext password to hash for the offline
+  /// fallback, so the old admin's offline-login fields are cleared instead
+  /// of left stale (verifyOffline must never match the wrong admin).
+  Future<void> saveAfterPinLogin({
+    required int adminId,
+    required List<String> permissions,
+    required String refreshToken,
+  }) async {
+    await _storage.write(key: _adminIdKey, value: adminId.toString());
+    await _storage.delete(key: _passwordHashKey);
+    await _storage.delete(key: _saltKey);
+    await _storage.write(key: _permissionsKey, value: jsonEncode(permissions));
+    await _storage.write(key: _refreshTokenKey, value: refreshToken);
+  }
+
   Future<bool> verifyOffline(String password) async {
     final storedHashHex = await _storage.read(key: _passwordHashKey);
     final storedSaltHex = await _storage.read(key: _saltKey);

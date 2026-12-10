@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/i18n/labels.dart';
 import 'pos_repository.dart';
 
 /// Looks up a POS receipt by its order/receipt number, or by searching for
@@ -220,7 +221,7 @@ class _PosReturnDialogState extends State<PosReturnDialog> {
     final items = _returnableItems;
     return [
       const Divider(),
-      Text('Чек №${order['id']} (${order['order_status']})', style: const TextStyle(fontWeight: FontWeight.bold)),
+      Text('Чек №${order['id']} (${orderStatusLabel(order['order_status']?.toString())})', style: const TextStyle(fontWeight: FontWeight.bold)),
       const SizedBox(height: 8),
       if (items.isEmpty) const Text('Все позиции этого чека уже возвращены'),
       for (final item in items)

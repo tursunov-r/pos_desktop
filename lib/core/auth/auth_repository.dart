@@ -10,6 +10,9 @@ class LoginResult {
     this.permissions,
     this.offline = false,
     this.accessToken,
+    this.adminId,
+    this.name,
+    this.image,
   });
 
   final bool success;
@@ -23,6 +26,12 @@ class LoginResult {
   /// offline-fallback path, which never reached the server and so has no
   /// fresh token to hand back.
   final String? accessToken;
+
+  /// Identity fields from the online response, used to remember this admin
+  /// in the startup account picker. Null for the offline-fallback path.
+  final int? adminId;
+  final String? name;
+  final String? image;
 }
 
 /// Logs an admin in against the backend, falling back to a locally-cached,
@@ -63,6 +72,9 @@ class AuthRepository {
         success: true,
         permissions: permissions,
         accessToken: data['access_token'] as String,
+        adminId: admin['id'] as int,
+        name: admin['name'] as String?,
+        image: admin['image'] as String?,
       );
     } on DioException catch (error) {
       if (!_connectivityFailureTypes.contains(error.type)) {
@@ -77,6 +89,41 @@ class AuthRepository {
       }
       final permissions = await _credentialStore.cachedPermissions();
       return LoginResult(success: true, permissions: permissions, offline: true);
+    }
+  }
+
+  /// Re-authenticates a different admin on this shared terminal without
+  /// touching whoever was previously logged in - no prior session is
+  /// revoked, matching the "several admins active at once, switch by PIN"
+  /// requirement. No offline fallback: a PIN login always needs the
+  /// network, same as the backend-only `/admin/auth/pin-login` call it
+  /// wraps.
+  Future<LoginResult> pinLogin(int adminId, String pin) async {
+    try {
+      final response = await _dio.post<Map<String, dynamic>>(
+        '/admin/auth/pin-login',
+        data: {'admin_id': adminId, 'pin': pin},
+      );
+      final data = response.data!;
+      final admin = data['admin'] as Map<String, dynamic>;
+      final permissions = (admin['permissions'] as List).cast<String>();
+
+      await _credentialStore.saveAfterPinLogin(
+        adminId: admin['id'] as int,
+        permissions: permissions,
+        refreshToken: data['refresh_token'] as String,
+      );
+
+      return LoginResult(
+        success: true,
+        permissions: permissions,
+        accessToken: data['access_token'] as String,
+        adminId: admin['id'] as int,
+        name: admin['name'] as String?,
+        image: admin['image'] as String?,
+      );
+    } on DioException {
+      return const LoginResult(success: false);
     }
   }
 

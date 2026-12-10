@@ -5,6 +5,8 @@ import 'package:pos_desktop/core/db/app_database.dart';
 import 'package:pos_desktop/core/nav/nav_config.dart';
 import 'package:pos_desktop/core/nav/permission_filter.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
+import 'package:pos_desktop/features/cash_register/cash_register_repository.dart';
+import 'package:pos_desktop/features/cash_register/cash_register_screen.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
 import 'package:pos_desktop/features/pos/pos_return_dialog.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
@@ -29,6 +31,7 @@ class NavShell extends StatefulWidget {
     required this.authRepository,
     required this.receiptPrinterService,
     required this.onLoggedOut,
+    required this.onSwitchEmployee,
   });
 
   final List<String> permissions;
@@ -40,9 +43,15 @@ class NavShell extends StatefulWidget {
   final ReceiptPrinterService receiptPrinterService;
 
   /// Signals the composition root (`main.dart`'s `_MyAppState`) to drop back
-  /// to the login screen after a successful logout — `NavShell` has no
-  /// other way to reach the session state that owns that branching.
+  /// to the account picker after ending the shift (full backend logout) —
+  /// `NavShell` has no other way to reach the session state that owns that
+  /// branching.
   final VoidCallback onLoggedOut;
+
+  /// Drops back to the account picker WITHOUT logging out - the current
+  /// admin's backend session/shift stays open, another admin just takes
+  /// over the terminal and re-authenticates with their own PIN.
+  final VoidCallback onSwitchEmployee;
 
   @override
   State<NavShell> createState() => _NavShellState();
@@ -100,7 +109,7 @@ class _NavShellState extends State<NavShell> {
                   destinations: [
                     for (final entry in entries)
                       NavigationRailDestination(
-                        icon: const Icon(Icons.circle_outlined),
+                        icon: Icon(entry.icon),
                         label: Text(entry.label),
                       ),
                   ],
@@ -127,20 +136,51 @@ class _NavShellState extends State<NavShell> {
           onPressed: _openReturnDialog,
         ),
         IconButton(
+          icon: const Icon(Icons.point_of_sale),
+          tooltip: 'Касса склада',
+          onPressed: _openCashRegister,
+        ),
+        IconButton(
           icon: const Icon(Icons.print),
           tooltip: 'Настройки принтера',
           onPressed: _openPrinterSettings,
         ),
         IconButton(
+          icon: const Icon(Icons.switch_account),
+          tooltip: 'Сменить сотрудника',
+          onPressed: widget.onSwitchEmployee,
+        ),
+        IconButton(
           icon: const Icon(Icons.logout),
-          tooltip: 'Выйти',
-          onPressed: _logout,
+          tooltip: 'Завершить смену',
+          onPressed: _confirmEndShift,
         ),
       ],
     );
   }
 
+  Future<void> _confirmEndShift() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Завершить смену?'),
+        content: const Text('Текущая сессия будет закрыта. Понадобится повторный вход.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Завершить смену')),
+        ],
+      ),
+    );
+    if (confirmed == true) await _logout();
+  }
+
   Future<void> _logout() => performLogout(widget.authRepository, widget.onLoggedOut);
+
+  void _openCashRegister() {
+    Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => CashRegisterScreen(repository: CashRegisterRepository(apiClient: widget.apiClient)),
+    ));
+  }
 
   void _openReturnDialog() {
     showDialog<void>(

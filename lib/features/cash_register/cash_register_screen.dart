@@ -1,0 +1,260 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'cash_register_repository.dart';
+
+const _withdrawalCategories = ['инкассация', 'другое'];
+const _periods = {
+  'today': 'Сегодня',
+  'yesterday': 'Вчера',
+  'week': 'Текущая неделя',
+  'month': 'Текущий месяц',
+  'year': 'Текущий год',
+};
+const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата'};
+const _statusLabels = {'completed': 'Выполнено', 'pending': 'В ожидании', 'approved': 'Одобрено', 'denied': 'Отклонено'};
+
+/// The terminal's own cash register (whichever warehouse the admin's
+/// current shift is pinned to) with its finance report, recount and
+/// withdrawal-request actions - desktop counterpart of admin_mobile's
+/// CashRegisterScreen "mine" view. Unlike the mobile/web admin, this
+/// project has no warehouse-browsing screen yet to open an arbitrary
+/// warehouse's register from - only "mine" is wired up here.
+class CashRegisterScreen extends StatefulWidget {
+  const CashRegisterScreen({super.key, required this.repository});
+
+  final CashRegisterRepository repository;
+
+  @override
+  State<CashRegisterScreen> createState() => _CashRegisterScreenState();
+}
+
+class _CashRegisterScreenState extends State<CashRegisterScreen> {
+  String? _ownerType;
+  int? _ownerId;
+  Map<String, dynamic>? _registerData;
+  Map<String, dynamic>? _financeReport;
+  String _period = 'today';
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final key = await widget.repository.myRegisterKey();
+      _ownerType = key['owner_type'] as String;
+      _ownerId = key['owner_id'] as int?;
+      if (_ownerId == null) {
+        if (!mounted) return;
+        setState(() => _error = 'Начните смену на складе, чтобы открыть кассу');
+        return;
+      }
+      final registerData = await widget.repository.getRegister(_ownerType!, _ownerId!);
+      final financeReport = await widget.repository.warehouseFinanceReport(_ownerId!, period: _period);
+      if (!mounted) return;
+      setState(() {
+        _registerData = registerData;
+        _financeReport = financeReport;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = 'Не удалось загрузить кассу');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _recount() async {
+    final controller = TextEditingController();
+    final noteController = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Пересчёт кассы'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: controller,
+              decoration: const InputDecoration(labelText: 'Фактический остаток'),
+              keyboardType: TextInputType.number,
+            ),
+            TextField(controller: noteController, decoration: const InputDecoration(labelText: 'Комментарий')),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Сохранить')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    final newBalance = double.tryParse(controller.text);
+    if (newBalance == null) return;
+    try {
+      final result = await widget.repository.recount(_ownerType!, _ownerId!, newBalance, noteController.text);
+      await _load();
+      if (!mounted) return;
+      final isShortage = result['is_shortage'] == true;
+      final difference = (result['difference'] as num?) ?? 0;
+      final message = isShortage
+          ? 'Недостача: ${result['shortage_amount']}'
+          : difference > 0
+              ? 'Излишек: $difference'
+              : 'Остаток совпал, расхождений нет';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = 'Не удалось выполнить пересчёт');
+    }
+  }
+
+  Future<void> _requestWithdrawal() async {
+    final amountController = TextEditingController();
+    final commentController = TextEditingController();
+    String category = _withdrawalCategories.first;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Запросить выдачу'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: amountController,
+                decoration: const InputDecoration(labelText: 'Сумма'),
+                keyboardType: TextInputType.number,
+              ),
+              DropdownButtonFormField<String>(
+                initialValue: category,
+                decoration: const InputDecoration(labelText: 'Категория'),
+                items: _withdrawalCategories.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
+                onChanged: (v) => setDialogState(() => category = v ?? category),
+              ),
+              TextField(controller: commentController, decoration: const InputDecoration(labelText: 'Комментарий')),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Запросить')),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    final amount = double.tryParse(amountController.text);
+    if (amount == null) return;
+    try {
+      await widget.repository.requestWithdrawal(_ownerType!, _ownerId!, amount, category, commentController.text);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Запрос на выдачу отправлен')));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = 'Не удалось отправить запрос');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Касса склада')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                padding: const EdgeInsets.all(24),
+                children: [
+                  if (_error != null) Text(_error!, style: const TextStyle(color: Colors.red)),
+                  if (_financeReport != null) ..._buildFinanceSection(),
+                  if (_registerData != null) ...[
+                    Text(
+                      'Баланс: ${_registerData!['register']['balance']}',
+                      style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        OutlinedButton(onPressed: _recount, child: const Text('Пересчёт')),
+                        const SizedBox(width: 8),
+                        OutlinedButton(onPressed: _requestWithdrawal, child: const Text('Выдача')),
+                      ],
+                    ),
+                    const Divider(height: 24),
+                    const Text('Последние операции', style: TextStyle(fontWeight: FontWeight.bold)),
+                    for (final txn in (_registerData!['transactions'] as List).cast<Map<String, dynamic>>())
+                      ListTile(
+                        title: Text(
+                          '${_typeLabels[txn['type']] ?? txn['type']}: ${txn['amount']} '
+                          '(${_statusLabels[txn['status']] ?? txn['status']})',
+                        ),
+                        subtitle: Text([
+                          if (txn['created_by_admin_name'] != null) 'Внёс: ${txn['created_by_admin_name']}',
+                          if (txn['decided_by_admin_name'] != null) 'Решил: ${txn['decided_by_admin_name']}',
+                          if (txn['reason'] != null) '${txn['reason']}',
+                        ].join(' · ')),
+                        trailing: Text('${txn['balance_after'] ?? ''}'),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+    );
+  }
+
+  List<Widget> _buildFinanceSection() {
+    final report = _financeReport!;
+    Widget stat(String label, dynamic value) => SizedBox(
+          width: 170,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                Text('$value', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        );
+    return [
+      Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text('Финансы склада «${report['warehouse_name']}»', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          DropdownButton<String>(
+            value: _period,
+            items: _periods.entries.map((e) => DropdownMenuItem(value: e.key, child: Text(e.value))).toList(),
+            onChanged: (v) {
+              if (v == null) return;
+              setState(() => _period = v);
+              _load();
+            },
+          ),
+        ],
+      ),
+      Wrap(
+        children: [
+          stat('Наличными', report['cash_total']),
+          stat('Картой', report['card_total']),
+          stat('Выручка', report['revenue']),
+          stat('Себестоимость', report['cost_of_goods']),
+          stat('Зарплата выплачена', report['wages_paid']),
+          stat('Прочие списания', report['other_withdrawals']),
+          stat('Заказов', report['order_count']),
+          stat('Чистая прибыль', report['net_profit']),
+        ],
+      ),
+      const Divider(height: 24),
+    ];
+  }
+}

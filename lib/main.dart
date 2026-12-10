@@ -6,20 +6,24 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:pos_desktop/core/auth/account_directory.dart';
 import 'package:pos_desktop/core/auth/auth_repository.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/db/app_database.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
+import 'package:pos_desktop/core/window/kiosk_window_service.dart';
+import 'package:pos_desktop/features/auth/account_picker_screen.dart';
 import 'package:pos_desktop/features/auth/login_screen.dart';
+import 'package:pos_desktop/features/auth/pin_entry_screen.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
 import 'package:pos_desktop/features/nav/nav_shell.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
+import 'package:pos_desktop/theme.dart';
 
-// Placeholder — the real backend URL needs real configuration (per
-// environment/deployment) later; not worth building that now.
-const _apiBaseUrl = 'http://localhost:8000/api/v1';
+// The real production API - same backend as admin_mobile.
+const _apiBaseUrl = 'https://api.domikosha.kz/api/v1';
 
 AppDatabase _openAppDatabase() {
   final executor = LazyDatabase(() async {
@@ -42,6 +46,8 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   final CredentialStore _credentialStore = CredentialStore();
+  final AccountDirectory _accountDirectory = AccountDirectory();
+  final KioskWindowService _kioskWindowService = KioskWindowService();
   late final Dio _dio = Dio(BaseOptions(baseUrl: _apiBaseUrl));
   late final ApiClient _apiClient =
       ApiClient(dio: _dio, credentialStore: _credentialStore);
@@ -61,6 +67,33 @@ class _MyAppState extends State<MyApp> {
       ReceiptPrinterService(apiClient: _apiClient);
 
   List<String>? _permissions;
+  // Empty until `_loadAccounts()` resolves - a cold start (truly no cached
+  // accounts) and the brief moment before a warm start's secure-storage
+  // read resolves look identical, so both correctly render the full login
+  // form first; a warm start swaps to the picker a frame later.
+  List<CachedAccount> _accounts = [];
+  // Non-null while the PIN pad for this cached account is on screen.
+  CachedAccount? _pendingPinAccount;
+  // True when the admin explicitly asked for the full email/password form
+  // instead of picking a cached account (new admin, or forgot their PIN).
+  bool _showLoginForm = false;
+  // SyncEngine.start() subscribes a connectivity listener with no dedupe of
+  // its own — calling it again on every employee switch would stack a new
+  // listener (and double-drain the outbox) on top of the last one.
+  bool _syncStarted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_kioskWindowService.enterKioskMode());
+    _loadAccounts();
+  }
+
+  Future<void> _loadAccounts() async {
+    final accounts = await _accountDirectory.list();
+    if (!mounted || accounts.isEmpty) return;
+    setState(() => _accounts = accounts);
+  }
 
   Future<void> _onLoginSuccess(LoginResult result) async {
     // Offline login's fallback path has no fresh access token (it never
@@ -70,17 +103,50 @@ class _MyAppState extends State<MyApp> {
     if (result.accessToken != null) {
       _apiClient.setAccessToken(result.accessToken!);
     }
-    await _syncEngine.start();
+    if (result.adminId != null && result.name != null) {
+      final account = CachedAccount(adminId: result.adminId!, name: result.name!, image: result.image);
+      await _accountDirectory.remember(account);
+      _accounts = [..._accounts.where((a) => a.adminId != account.adminId), account];
+    }
+    if (!_syncStarted) {
+      _syncStarted = true;
+      await _syncEngine.start();
+    }
     // Best-effort — a failed refresh just means the receipt printer falls
     // back to its last cached shop name/paper-width list (or the [58, 80]
     // default on a brand-new device), never blocks login.
     unawaited(_receiptPrinterService.refreshShopConfig());
-    setState(() => _permissions = result.permissions ?? []);
+    if (!mounted) return;
+    setState(() {
+      _permissions = result.permissions ?? [];
+      _pendingPinAccount = null;
+      _showLoginForm = false;
+    });
   }
 
-  void _onLoggedOut() {
-    setState(() => _permissions = null);
+  /// Ends the current admin's shift: their backend session is revoked
+  /// (handled by `performLogout` before this runs), so only the picker —
+  /// never a silent resume — can bring them back.
+  void _onShiftEnded() {
+    setState(() {
+      _permissions = null;
+      _pendingPinAccount = null;
+      _showLoginForm = false;
+    });
   }
+
+  /// Hands the terminal to a different admin without touching the current
+  /// admin's backend session — their shift keeps running; only the PIN pad
+  /// can bring this screen back to them.
+  void _onSwitchEmployee() {
+    setState(() {
+      _permissions = null;
+      _pendingPinAccount = null;
+      _showLoginForm = false;
+    });
+  }
+
+  Future<void> _exitApp() => _kioskWindowService.exitApp();
 
   @override
   void dispose() {
@@ -93,19 +159,49 @@ class _MyAppState extends State<MyApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'POS Desktop',
-      theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple)),
-      home: _permissions == null
-          ? LoginScreen(authRepository: _authRepository, onLoginSuccess: _onLoginSuccess)
-          : NavShell(
-              permissions: _permissions!,
-              apiClient: _apiClient,
-              db: _db,
-              connectivityService: _connectivityService,
-              syncEngine: _syncEngine,
-              authRepository: _authRepository,
-              receiptPrinterService: _receiptPrinterService,
-              onLoggedOut: _onLoggedOut,
-            ),
+      theme: buildAppTheme(),
+      home: _buildHome(),
+    );
+  }
+
+  Widget _buildHome() {
+    if (_permissions != null) {
+      return NavShell(
+        permissions: _permissions!,
+        apiClient: _apiClient,
+        db: _db,
+        connectivityService: _connectivityService,
+        syncEngine: _syncEngine,
+        authRepository: _authRepository,
+        receiptPrinterService: _receiptPrinterService,
+        onLoggedOut: _onShiftEnded,
+        onSwitchEmployee: _onSwitchEmployee,
+      );
+    }
+    if (_pendingPinAccount != null) {
+      return PinEntryScreen(
+        account: _pendingPinAccount!,
+        authRepository: _authRepository,
+        onLoginSuccess: _onLoginSuccess,
+        onUseEmailInstead: () => setState(() {
+          _pendingPinAccount = null;
+          _showLoginForm = true;
+        }),
+        onBack: () => setState(() => _pendingPinAccount = null),
+      );
+    }
+    if (_accounts.isEmpty || _showLoginForm) {
+      return LoginScreen(
+        authRepository: _authRepository,
+        onLoginSuccess: _onLoginSuccess,
+        onCancel: _accounts.isEmpty ? null : () => setState(() => _showLoginForm = false),
+      );
+    }
+    return AccountPickerScreen(
+      accounts: _accounts,
+      onPickAccount: (account) => setState(() => _pendingPinAccount = account),
+      onAddAccount: () => setState(() => _showLoginForm = true),
+      onExitApp: _exitApp,
     );
   }
 }
