@@ -325,7 +325,60 @@ f"pos-offline-{client_action_id}"` на случай краша между за�
 
 ---
 
-## 6. Чеклист при портировании в pos_desktop
+## 6. Смены — уже реализовано в pos_desktop
+
+В отличие от остальных разделов этого файла, фича смен в pos_desktop **уже
+портирована** (коммит `c3bcf45`, "POS: shifts, redesigned checkout, per-item
+price edit") — описано здесь как пример того, как остальные фичи должны
+портироваться 1:1.
+
+- `lib/features/shift/shift_repository.dart` — тонкая обёртка над
+  `/admin/shifts/*`, без переименования полей:
+  - `ShiftStatus.fromJson` читает `open`, `shift.started_at`, `shift.warehouse_name`,
+    `today_wage`, `commission_amount`, `today_sales`, `applicable_percent` —
+    ровно то же, что отдаёт `GET /status`. `earnedToday` = `todayWage + commissionAmount`.
+  - `ShiftPayout.fromJson` читает `wage_amount`, `commission_amount`,
+    `total_amount`, `applicable_percent` — общее для `GET /payout-preview` и
+    `POST /finish-work`.
+  - `start({warehouseId})` → `POST /start` (`warehouse_id: null` если склад
+    единственный назначенный — сервер сам резолвит).
+  - `end()` → `POST /end`; `payoutPreview()` → `GET /payout-preview`;
+    `finishWork()` → `POST /finish-work`.
+  - `warehouses()` → `GET /admin/warehouses?limit=100`, для пикера склада при
+    старте смены, если у админа 0 или 2+ назначенных складов.
+
+- `lib/features/shift/shift_bar.dart`:
+  - `ShiftController extends ChangeNotifier` — общий источник правды для
+    `ShiftBar` и POS-экрана (`blocksSales` = `true`, когда сервер подтвердил,
+    что смены нет — пока статус неизвестен (офлайн), продажи не блокируются,
+    т.к. офлайн-продажи должны продолжать работать).
+  - `ShiftBar` — полоска под аппбаром: индикатор открыта/закрыта, название
+    склада, таймер отработанного времени (тикает каждую секунду локально,
+    плюс реальный опрос статуса раз в минуту), "Заработано сегодня"
+    (`earnedToday`), кнопки "Начать смену"/"Завершить смену".
+  - Старт смены: если назначен ровно 1 склад — без пикера; если 0 или 2+ —
+    показывается `SimpleDialog` с выбором склада (фильтруется по
+    `warehouseIds` админа, если он не безлимитный).
+  - Завершение смены — **тот же порядок, что в вебе**: сначала
+    `POST /end` (здесь бэк начисляет ЗП за смену), потом сразу
+    `GET /payout-preview` и диалог `_PayoutDialog` с разбивкой
+    "ЗП за смены" / "Комиссия с продаж (N%)" / "Итого к выдаче", кнопки
+    "Выдать позже" / "Выдать наличными" → `finishWork()`.
+  - Если смену закрыли, но выплату отложили ("Выдать позже") —
+    `ShiftController.refresh()` подтягивает `payoutPreview()` заново и
+    показывает "К выдаче продавцу: …" в полоске с кнопкой "Выдать ЗП",
+    пока не нажмут её.
+  - POS-экран блокирует продажу (`_shiftBlocksSales`), если нет открытой
+    смены — соответствует бэкенд-инварианту "каждая продажа обязана быть
+    привязана к складу активной смены" из раздела 1.
+
+Не портировано (пока не нужно для pos_desktop): очередь выплат супер-админа
+(`/payouts/pending`, `/payouts/{id}/confirm-payout`) — это экран супер-админа,
+в вебе (`PayoutsQueue.vue`), не кассира.
+
+---
+
+## 7. Чеклист при портировании в pos_desktop
 
 Когда берём очередную фичу отсюда в pos_desktop:
 
