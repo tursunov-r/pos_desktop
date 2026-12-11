@@ -69,6 +69,14 @@ class PosRepository {
     return response.data!;
   }
 
+  Future<Map<String, dynamic>> updatePrice(int itemId, double price) async {
+    final response = await _apiClient.put<Map<String, dynamic>>(
+      '/admin/pos/price-update/$itemId',
+      data: {'price': price},
+    );
+    return response.data!;
+  }
+
   Future<void> addToCart({
     required int productId,
     String? variant,

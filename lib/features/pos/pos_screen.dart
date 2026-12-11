@@ -251,6 +251,38 @@ class _PosScreenState extends State<PosScreen> {
     }
   }
 
+  Future<void> _editPrice(Map<String, dynamic> item) async {
+    final controller = TextEditingController(text: '${item['price']}');
+    final price = await showDialog<double>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Цена за единицу'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Цена'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, double.tryParse(controller.text)),
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+    if (price == null || price < 0) return;
+    try {
+      final cart = await widget.repository.updatePrice(item['id'] as int, price);
+      if (!mounted) return;
+      setState(() => _cart = cart);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Не удалось изменить цену');
+    }
+  }
+
   double get _cartTotal => (_cart?['total'] as num?)?.toDouble() ?? 0;
 
   double _offlineItemsTotal(List<Map<String, dynamic>> items) => items.fold(
@@ -440,6 +472,15 @@ class _PosScreenState extends State<PosScreen> {
                         final item = items[index] as Map<String, dynamic>;
                         return ListTile(
                           title: Text(item['name']?.toString() ?? ''),
+                          subtitle: _isOnline
+                              ? GestureDetector(
+                                  onTap: () => _editPrice(item),
+                                  child: Text(
+                                    '${item['price']}',
+                                    style: const TextStyle(decoration: TextDecoration.underline),
+                                  ),
+                                )
+                              : null,
                           trailing: Text(item['quantity']?.toString() ?? ''),
                         );
                       },
