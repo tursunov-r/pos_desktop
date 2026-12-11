@@ -1,0 +1,339 @@
+# POS / смены / касса / финансы — как реализовано на бэке и в вебе
+
+Справочник для pos_desktop: что уже есть на бэкенде (`app/backend`) и в веб-админке
+(`app/frontend`). Фичи добавляются сюда по одной, по мере реализации. Цель — когда
+дойдём до pos_desktop, портировать то же самое 1:1 (те же эндпоинты, те же поля,
+та же логика), без угадывания.
+
+Все суммы — float, округление `round(x, 2)` на бэке перед отдачей.
+
+---
+
+## 1. Склады и привязка финансов (`AdminScope`)
+
+Любая финансовая операция (продажа, возврат, инкассация, зарплата) обязана быть
+привязана к конкретному складу — чтобы не было денег "висящих в никуде".
+
+`app/backend/app/services/admin_scope.py`:
+
+```python
+@dataclass
+class AdminScope:
+    admin_id: int
+    is_master: bool          # назначенных складов нет -> доступ ко всем
+    warehouse_ids: list[int] # назначенные склады (пусто, если is_master)
+    active_warehouse_id: int # склад ТЕКУЩЕЙ смены — куда падают продажи/касса прямо сейчас
+```
+
+- Админ без назначенных складов = `is_master` = безграничный доступ.
+- `active_warehouse_id` берётся из `AdminShift.warehouse_id` открытой смены. Если
+  смены нет — `0` (легаси "нет склада", не настоящий склад, для POS не годится).
+- `can_access(warehouse_id)` — `is_master or warehouse_id in warehouse_ids`.
+
+### Старт смены требует склад
+
+`AdminShiftService.start_shift(admin_id, warehouse_id=None)`
+(`app/backend/app/services/admin_shift_service.py`):
+
+- Админу назначен ровно 1 склад → `warehouse_id` клиента игнорируется, берётся
+  единственный назначенный.
+- Админу назначено 0 складов (безлимитный) → `warehouse_id` **обязателен**,
+  иначе `ValidationError("Выберите склад, на котором проходит смена")`. Раньше
+  тут был тихий фолбэк на `warehouse_id=0` — именно это и роняло деньги "в никуда".
+- Назначено 2+ складов → `warehouse_id` обязателен и должен быть среди
+  назначенных, иначе `ValidationError`.
+
+---
+
+## 2. Касса (`CashRegister` / `CashRegisterTransaction`)
+
+Одна касса на `(owner_type, owner_id)` — `owner_type` = `"warehouse"` или
+`"seller"`. `owner_id=0` для `"warehouse"` **запрещён** — не настоящий склад.
+
+Модели — `app/backend/app/models/cash_register.py`:
+
+```python
+CashRegister: id, owner_type, owner_id, balance
+CashRegisterTransaction:
+    id, register_id, type,              # "sale"|"refund"|"recount"|"withdrawal"
+    amount, balance_after, status,       # "pending"|"completed"|"approved"|"rejected"
+    reason, reference_type, reference_id,
+    created_by_admin_id, decided_by_admin_id, decided_at
+```
+
+Сервис — `app/backend/app/services/cash_register_service.py`:
+
+- `record_cash_sale(owner_type, owner_id, amount, order_id, created_by_admin_id=0)`
+  — кредитует кассу при оплате наличными (в т.ч. mixed-частично-наличная). Вызывается:
+  - из `pos_service.place_order` (обычный POS-чек),
+  - из `pos_service.sync_offline_sales` (офлайн-синк),
+  - из `order_service.update_status` при переходе неоплачен→доставлен для
+    `cash_on_delivery` (веб/интернет-заказ, доставленный курьером за наличные).
+- `record_refund(owner_type, owner_id, amount, order_id, created_by_admin_id=0)`
+  — списывает кассу при возврате POS-чека; **может уйти в минус** (без floor-guard),
+  это легитимно если возврат больше, чем физически в кассе.
+- `recount(owner_type, owner_id, new_balance, admin_id, note)` — админ вручную
+  пересчитал нал и указал реальный остаток; создаёт транзакцию `type="recount"`,
+  возвращает `{previous_balance, new_balance, difference, is_shortage, shortage_amount}`.
+- `request_withdrawal(owner_type, owner_id, amount, category, comment, admin_id)`
+  — заявка на инкассацию, `category` ∈ `("инкассация", "другое")`; "другое" требует
+  комментарий. Создаётся как `status="pending"`, фактически не списывает баланс
+  до `decide_withdrawal`.
+- `decide_withdrawal(transaction_id, approve, admin_id, note)` — супер-админ
+  подтверждает/отклоняет заявку; подтверждение реально списывает баланс (row-lock,
+  защита от двойного решения при гонке).
+- `confirm_payout(payout_id, admin_id)` — супер-админ подтверждает выплату ЗП
+  кассиру наличными из кассы ЕГО активного склада (создаёт кассовую транзакцию
+  списания + помечает `AdminPayout.is_paid=True`).
+- `list_all_warehouse_registers()` — список касс по всем складам (для супер-админа),
+  создаёт кассу "на лету" если её ещё не было (нулевой баланс).
+- `list_transactions` / `list_pending_withdrawals` / `list_pending_payouts` — у
+  каждой транзакции/выплаты резолвится `created_by_admin_name`/`admin_name` (ФИО,
+  а не "Админ #N").
+
+### Роуты — `app/backend/app/routes/admin_cash_register.py`
+(префикс `/api/v1/admin/cash-register`)
+
+| Метод | Путь | Кто | Назначение |
+|---|---|---|---|
+| GET | `/mine` | любой админ | резолвит СВОЮ кассу (`{owner_type:"warehouse", owner_id}`); `owner_id: null` если нет активного склада |
+| GET | `/warehouses` | супер-админ | баланс касс по всем складам |
+| GET | `/withdrawals/pending` | супер-админ | заявки на инкассацию, ожидающие решения |
+| POST | `/withdrawals/{id}/decide` | супер-админ | подтвердить/отклонить заявку |
+| GET | `/{owner_type}/{owner_id}` | владелец/супер-админ | короткая выжимка: касса + первая страница транзакций |
+| GET | `/{owner_type}/{owner_id}/transactions` | супер-админ | полный список транзакций, фильтр `type`, пагинация |
+| POST | `/{owner_type}/{owner_id}/recount` | право `cash_register_recount` | пересчёт |
+| POST | `/{owner_type}/{owner_id}/withdrawals` | владелец | заявка на инкассацию |
+
+Доступ к чужому складу (не своему и не супер-админ) → `AuthorizationError` (403,
+не 401 — иначе фронт по ошибке разлогинивает админа).
+
+---
+
+## 3. Смены и зарплата (`AdminShift` / `AdminPayout` / `AdminCommissionTier`)
+
+### Режимы оплаты (`Admin.wage_mode`)
+
+`app/backend/app/models/admin.py`: `hourly_wage` (float), `wage_mode` (`"hourly"`
+по умолчанию | `"per_shift"`), `shift_wage` (float, фикс за смену).
+
+При старте смены все три поля **снэпшотятся** в `AdminShift` —
+`hourly_wage_snapshot` / `wage_mode_snapshot` / `shift_wage_snapshot` — так что
+смена платит по ставке на момент клок-ина, а не по текущим (возможно уже
+изменённым) настройкам админа.
+
+### Начисление (`AdminShiftService._credit_shift`, `app/backend/app/services/admin_shift_service.py`)
+
+- **`per_shift`**: ничего не начисляется пока смена открыта. В момент
+  `end_shift` (финальный вызов, `is_final=True`) начисляется `shift_wage_snapshot`
+  целиком, один раз (защита от повторного начисления — проверка `accrued_wage != 0`).
+- **`hourly`**: фоновый тик каждые 5 минут (`credit_tick`, запускается как asyncio
+  задача на весь жизненный цикл процесса — `run_shift_wage_loop`) начисляет только
+  ЦЕЛЫЕ отработанные часы. При `end_shift` (`is_final=True`) довдобавок
+  пропорционально начисляется "хвостовой" неполный час — иначе смена короче часа
+  закрывалась с 0.00.
+
+### Проекция зарплаты ДО закрытия смены — `AdminShiftService.project_wage(shift, now)`
+
+Критично: пока смена открыта, сырое `accrued_wage` НЕ актуально (`per_shift`
+всегда 0 до закрытия, `hourly` не включает текущий неполный час). Любой экран,
+который показывает "сколько заработано" **до** нажатия "завершить смену" (статус
+смены, предпросмотр выплаты), должен использовать `project_wage`, а не читать
+`accrued_wage` напрямую — иначе ЗП показывает 0, а комиссия (считается живьём)
+нет. Это чинится здесь:
+
+```python
+@staticmethod
+def project_wage(shift, now: datetime) -> float:
+    if shift.status != "open":
+        return shift.accrued_wage
+    if shift.wage_mode_snapshot == "per_shift":
+        return shift.shift_wage_snapshot
+    elapsed_seconds = (now - shift.last_credited_at).total_seconds()
+    if elapsed_seconds <= 0:
+        return shift.accrued_wage
+    elapsed_hours = elapsed_seconds / 3600
+    return round(shift.accrued_wage + elapsed_hours * shift.hourly_wage_snapshot, 2)
+```
+
+Используется в `get_status` (сумма по сменам сегодня) и в
+`admin_payout_service._compute_due` (предпросмотр выплаты).
+
+### Комиссия (`AdminCommissionService.get_today_commission`, `app/backend/app/services/admin_commission_service.py`)
+
+Ступенчатая (не прогрессивная): берутся сегодняшние POS-продажи админа
+(`order_repository.get_admin_pos_sales_total`), среди `AdminCommissionTier`
+(отсортированных по `min_sales_amount` возрастанию) находится самый высокий порог,
+который сегодняшние продажи превысили — его `percent` применяется **ко всей** сумме
+продаж, не маржинально.
+
+```python
+{"today_sales": ..., "applicable_percent": ..., "commission_amount": round(sales * percent / 100, 2)}
+```
+
+### Выплата (`AdminPayoutService`, `app/backend/app/services/admin_payout_service.py`)
+
+`_compute_due(admin_id)` — сколько причитается ПРЯМО СЕЙЧАС сверх уже выплаченного
+сегодня: `(today_wage - уже_выплачено_зп) + (today_commission - уже_выплачено_комиссии)`,
+каждое зажато в `max(0, ...)`.
+
+- `preview(admin_id)` → `GET /payout-preview` — просто `_compute_due`, ничего не
+  мутирует, можно звать сколько угодно раз.
+- `finish_work(admin_id)` → `POST /finish-work` — закрывает открытую смену (если
+  есть), считает `_compute_due`, создаёт `AdminPayout` строку с этим инкрементом
+  (**не всей суммой за день** — именно разницей с последней выплаты, так что
+  "Завершить работу" можно жать повторно за день без двойной оплаты).
+
+`AdminPayout` копится как `is_paid=False`, пока супер-админ не подтвердит через
+`cash_register_service.confirm_payout` → `POST /payouts/{id}/confirm-payout`.
+
+### Роуты — `app/backend/app/routes/admin_shift.py` (`/api/v1/admin/shifts`)
+
+| Метод | Путь | Кто | Возвращает |
+|---|---|---|---|
+| POST | `/start` | любой админ | `{id, warehouse_id, started_at, hourly_wage_snapshot, accrued_wage, status, ...}` |
+| POST | `/end` | любой админ | то же + `ended_at`, финально начисленная `accrued_wage` |
+| GET | `/status` | любой админ | `{open, shift, elapsed_seconds, today_wage}` + расплющенная комиссия (`today_sales`, `applicable_percent`, `commission_amount`) |
+| GET | `/payout-preview` | любой админ | `{wage_amount, commission_amount, total_amount, today_sales, applicable_percent}` |
+| POST | `/finish-work` | любой админ | то же, что preview, но реально закрывает смену и создаёт `AdminPayout` |
+| GET | `/payouts/pending` | супер-админ | список неоплаченных `AdminPayout` с `admin_name` |
+| POST | `/payouts/{id}/confirm-payout` | супер-админ | подтверждает выдачу наличных, списывает кассу активного склада ПОЛУЧАТЕЛЯ |
+
+### Веб UI
+
+- `app/frontend/src/views/admin/shifts/MyShift.vue` — тонкий pass-through:
+  рисует `today_wage` / `commission_amount` / `today_sales` / `applicable_percent`
+  из `/status` и `/payout-preview` / `/finish-work`, без собственной математики.
+- `app/frontend/src/views/admin/shifts/PayoutsQueue.vue` — очередь выплат для
+  супер-админа, кнопка "Выдал наличку" → `confirm-payout`; колонка "Админ"
+  показывает `payout.admin_name || "Админ #${id}"`.
+
+---
+
+## 4. POS-касса — корзина, чек, кассовые операции
+
+Единая фабрика роутов `_make_router()` в `app/backend/app/routes/pos.py` генерирует
+ИДЕНТИЧНЫЕ эндпоинты на `/api/v1/admin/pos/*` и `/api/v1/seller/pos/*` — любой новый
+роут корзины добавляется один раз внутри фабрики и появляется на обоих.
+
+### Модель корзины
+
+`PosCartItem`: `id, product_id, price, discount, quantity, variant, variations,
+tax, tax_model`. Все итоги считаются **только** из этих полей —
+`_build_cart_dict()` в `pos_service.py`:
+
+```
+subtotal = Σ price*qty
+tax      = Σ tax*qty
+item_discount = Σ discount*qty
+ext_discount  = cart.ext_discount (flat, зажат в subtotal) или % от subtotal
+total = max(subtotal + tax - ext_discount - coupon_discount, 0)
+```
+
+Значит правка цены/количества одной позиции **не требует** правки итогов — они
+выводятся заново на каждый `GET`/мутацию.
+
+### Эндпоинты корзины (всё из `_make_router`)
+
+| Метод | Путь | Делает |
+|---|---|---|
+| GET | `/cart` | текущая корзина |
+| PUT | `/change-customer` | привязать покупателя к текущей корзине |
+| POST | `/customer/add` | создать покупателя (нужен продавцу — у него нет доступа к `/admin/customer/add`) |
+| GET | `/search-product` | поиск товара (постранично) |
+| GET/POST/DELETE | `/quick-products` | "быстрые" товары кассира |
+| POST | `/add-to-cart` | добавить товар (проверка остатка варианта) |
+| PUT | `/quantity-update/{item_id}` | изменить количество (с проверкой остатка) |
+| **PUT** | **`/price-update/{item_id}`** | **изменить цену за единицу — по сути построчная скидка** |
+| DELETE | `/cart-remove/{item_id}` | убрать позицию |
+| PUT | `/update-discount` | скидка на всю корзину (`flat`/`percent`) |
+| POST/DELETE | `/coupon-discount` | применить/снять купон |
+| POST | `/hold` | отложить текущую корзину, открыть новую |
+| GET | `/order/view-hold-orders` | список отложенных корзин |
+| PUT | `/order/resume/{cart_id}` | вернуть отложенную корзину как текущую |
+| DELETE | `/order/cancel-order/{cart_id}` | удалить отложенную корзину |
+| POST | `/order/order-place` | оформить заказ (см. ниже) |
+| GET | `/returns/receipt/{order_id}` | найти чек по id для возврата |
+| GET | `/returns/search-product` | найти чеки по товару |
+| POST | `/returns/process` | оформить возврат (весь чек или отдельные позиции) |
+
+`PUT /price-update/{item_id}` — `PosService.update_item_price(seller_id, item_id,
+price, owner_type)`: `price < 0` → ошибка, иначе `pos_cart_repository.update_item(
+item, {"price": round(price, 2)})`. Это единственная правка, нужная для
+построчной скидки — пересчёт итогов происходит сам.
+
+### Оформление заказа — `PosService.place_order`
+
+1. Для `owner_type == "admin"` резолвится `warehouse_id` из `AdminScope.active_warehouse_id`
+   **до** проверки остатков (не после) — остаток проверяется **по конкретному складу**,
+   не по агрегату товара.
+2. `payment_method` ∈ `cash_on_delivery | card_terminal | mixed`. Для `mixed`
+   обязателен `cash_amount` (0..order_amount) — сервер сам считает долю карты как
+   остаток от авторитетного итога заказа, клиентской card_amount не доверяет.
+3. Создаётся `Order` (`order_type="POS"`, `order_status="delivered"`,
+   `payment_status="paid"` сразу), с `created_by_admin_id` = кассир.
+4. Списание остатка: `admin` → со склада (`warehouse_repository.adjust_stock`) +
+   пересинк агрегата товара; `seller` → глобальный остаток продавца.
+5. Если `order_cash_amount > 0` → `cash_register_service.record_cash_sale(...)`
+   на кассу `warehouse` (admin) или `seller` (seller), с `created_by_admin_id`.
+6. Корзина очищается и удаляется.
+
+### Возврат — `PosReturnService.process_return` (`app/backend/app/services/pos_return_service.py`)
+
+Находит чек (с проверкой scope склада для admin), без `items` — возвращает ВСЁ
+невозвращённое по каждой позиции чека; с `items` — только указанные
+`(order_detail_id, quantity)`. Пишет `returned_qty`, возвращает остаток на склад,
+кредитует кассу обратным движением через `cash_register_service.record_refund`.
+
+### Офлайн-синк (desktop/mobile могут торговать без связи)
+
+`POST /api/v1/admin/pos/sync-offline-sales` → `PosService.sync_offline_sales`.
+Каждое действие ключуется клиентским `client_action_id` — повторная отправка той
+же пачки не создаёт вторую продажу (есть и доп. защита по `order_group_id =
+f"pos-offline-{client_action_id}"` на случай краша между записью заказа и логом
+синка). Только `cash_on_delivery` (офлайн-продажа — только нал). Остаток
+форсированно списывается (может уйти в минус — помечается на сверку), касса
+кредитуется так же, как при обычном `place_order`.
+
+### Веб UI — `app/frontend/src/views/admin/pos/AdminPos.vue`
+
+- Строка позиции корзины: миниатюра, название/код/вариант, **поле количества**
+  (`input type=number`, `@change="updateQuantity"`), **поле цены за единицу**
+  (`input type=number step=0.01`, `@change="updatePrice"` → `PUT /price-update/{id}`),
+  сумма строки (`price*qty`), кнопка удалить.
+- Над списком — заголовок колонок: "Кол-во" / "Цена/ед." / "Сумма" (добавлено,
+  чтобы не путать поля на вид).
+- Общая скидка на корзину, купон, способ оплаты (cash/card/mixed с полем
+  "наличными получено" → авторасчёт сдачи/доли карты).
+
+---
+
+## 5. Заказы (веб-заказы, не только POS) — складская привязка в отчётах
+
+- `Order.created_by_admin_id` — кто оформил (POS-кассир; для веб-заказов 0).
+- `order_service.update_status`: когда заказ переходит из неоплаченного в
+  `delivered` при `payment_method == cash_on_delivery` (курьер принёс нал) —
+  сервер сам ставит `cash_amount`/`card_amount` и кредитует
+  `cash_register_service.record_cash_sale` на склад заказа — раньше такие продажи
+  вообще не попадали ни в одну кассу.
+- `order_repository.get_warehouse_pos_summary` / `get_warehouse_cost_of_goods` —
+  больше не фильтруют `order_type == "POS"`, считают ЛЮБОЙ тип заказа, выполненный
+  со склада — иначе отчёт по складу не включал обычные веб-заказы, доставленные
+  с него.
+- Отчёт по финансам (веб) считает конкретные склады отдельно + онлайн-оплату и
+  терминал по всем складам вместе — чтобы не было сумм без привязки.
+
+---
+
+## 6. Чеклист при портировании в pos_desktop
+
+Когда берём очередную фичу отсюда в pos_desktop:
+
+1. Эндпоинт тот же (`/admin/pos/*`, `/admin/shifts/*`, `/admin/cash-register/*`) —
+   никаких новых бэкенд-полей/роутов не придумывать, они уже есть.
+2. Повторить ИМЕНА полей ответа 1:1 (`today_wage`, `wage_amount`,
+   `applicable_percent`, `accrued_wage`, и т.д.) — веб и admin_mobile их уже
+   используют без переименования, расхождение здесь — частый источник багов
+   "показывает 0, хотя бэк отдаёт верно".
+3. Если фича требует новой бэкенд-логики — она описывается здесь ПЕРЕД тем, как
+   писать Flutter-код, а не выводится из UI веба.
