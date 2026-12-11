@@ -473,15 +473,21 @@ class _PosScreenState extends State<PosScreen> {
                         return ListTile(
                           title: Text(item['name']?.toString() ?? ''),
                           subtitle: _isOnline
-                              ? GestureDetector(
-                                  onTap: () => _editPrice(item),
-                                  child: Text(
-                                    '${item['price']}',
-                                    style: const TextStyle(decoration: TextDecoration.underline),
-                                  ),
+                              ? Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text('Цена: '),
+                                    GestureDetector(
+                                      onTap: () => _editPrice(item),
+                                      child: Text(
+                                        '${item['price']}',
+                                        style: const TextStyle(decoration: TextDecoration.underline),
+                                      ),
+                                    ),
+                                  ],
                                 )
                               : null,
-                          trailing: Text(item['quantity']?.toString() ?? ''),
+                          trailing: Text('Кол-во: ${item['quantity'] ?? ''}'),
                         );
                       },
                     ),
