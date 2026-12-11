@@ -13,9 +13,15 @@ class LoginResult {
     this.adminId,
     this.name,
     this.image,
+    this.warehouseIds,
   });
 
   final bool success;
+
+  /// Warehouses this admin is pinned to (`admin.warehouse_ids`); empty means
+  /// unrestricted. Null on the offline-fallback path. Drives the shift-start
+  /// warehouse picker the same way the web admin's POS page does.
+  final List<int>? warehouseIds;
   final List<String>? permissions;
 
   /// True when this result came from the offline fallback rather than a
@@ -75,6 +81,7 @@ class AuthRepository {
         adminId: admin['id'] as int,
         name: admin['name'] as String?,
         image: admin['image'] as String?,
+        warehouseIds: _warehouseIds(admin),
       );
     } on DioException catch (error) {
       if (!_connectivityFailureTypes.contains(error.type)) {
@@ -121,6 +128,7 @@ class AuthRepository {
         adminId: admin['id'] as int,
         name: admin['name'] as String?,
         image: admin['image'] as String?,
+        warehouseIds: _warehouseIds(admin),
       );
     } on DioException {
       return const LoginResult(success: false);
@@ -136,4 +144,7 @@ class AuthRepository {
     }
     await _credentialStore.clear();
   }
+
+  static List<int> _warehouseIds(Map<String, dynamic> admin) =>
+      ((admin['warehouse_ids'] as List?) ?? const []).map((id) => (id as num).toInt()).toList();
 }

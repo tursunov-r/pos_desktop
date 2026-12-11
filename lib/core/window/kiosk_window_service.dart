@@ -14,10 +14,16 @@ import 'package:window_manager/legacy.dart';
 /// project only ships desktop builds, but `flutter test` runs on the host
 /// platform's "native" target too.
 class KioskWindowService {
+  /// Kiosk lock is on by default (production cash register). Build with
+  /// `--dart-define=KIOSK=false` for a normal window: closable with Alt+F4,
+  /// taskbar (and its keyboard-layout indicator) visible.
+  static const bool kioskEnabled =
+      bool.fromEnvironment('KIOSK', defaultValue: true);
+
   bool get _isSupportedPlatform => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
   Future<void> enterKioskMode() async {
-    if (!_isSupportedPlatform) return;
+    if (!_isSupportedPlatform || !kioskEnabled) return;
     await windowManager.ensureInitialized();
     await windowManager.setPreventClose(true);
     await windowManager.setFullScreen(true);
@@ -30,6 +36,7 @@ class KioskWindowService {
     if (!_isSupportedPlatform) {
       exit(0);
     }
+    await windowManager.ensureInitialized();
     await windowManager.destroy();
   }
 }

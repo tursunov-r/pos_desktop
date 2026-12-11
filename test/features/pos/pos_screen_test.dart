@@ -12,6 +12,8 @@ import 'package:pos_desktop/core/printer/printer_backend.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
+import 'package:pos_desktop/features/shift/shift_bar.dart';
+import 'package:pos_desktop/features/shift/shift_repository.dart';
 
 /// Fake implementation of [ConnectivitySource] for tests — avoids touching
 /// the real connectivity_plus platform channel. Mirrors the pattern used in
@@ -79,11 +81,11 @@ ReceiptPrinterService _fakeReceiptPrinterService() => ReceiptPrinterService(
       printerBackend: FakePrinterBackend(),
     );
 
-/// Hand-written fake repository (no mocking library in this repo) that
-/// records how many times [searchProduct] is called — used to prove a
-/// single Enter press triggers exactly one search, not two.
+/// Hand-written fake repository (no mocking library in this repo). Keeps a
+/// server-shaped cart (`id`/`product_id`/`product_name`/`price`/`quantity`)
+/// and records every call the screen makes.
 class FakePosRepository extends PosRepository {
-  FakePosRepository()
+  FakePosRepository({this.products = const [_testProduct]})
       : super(
           apiClient: ApiClient(
             dio: Dio(),
@@ -95,51 +97,79 @@ class FakePosRepository extends PosRepository {
           ),
         );
 
+  final List<PosProduct> products;
+
   int searchProductCallCount = 0;
+  int addToCartCallCount = 0;
+  int updateQuantityCallCount = 0;
   int placeOrderCallCount = 0;
   int placeOrderOfflineCallCount = 0;
+  int holdCallCount = 0;
   Map<String, dynamic>? lastOfflineCart;
   String? lastPaymentMethod;
   double? lastCashAmount;
   double? lastPaidAmount;
   double? lastChangeAmount;
-  bool _hasCartItem = false;
+  final List<Map<String, dynamic>> _items = [];
+
+  Map<String, dynamic> _cart() => {
+        'items': [for (final i in _items) Map<String, dynamic>.from(i)],
+        'subtotal': _total(),
+        'tax': 0,
+        'item_discount': 0,
+        'ext_discount': 0,
+        'coupon_discount': 0,
+        'total': _total(),
+      };
+
+  double _total() => _items.fold(0.0, (s, i) => s + (i['price'] as double) * (i['quantity'] as int));
 
   @override
   Future<List<PosProduct>> searchProduct(String query, {int page = 1, int limit = 20}) async {
     searchProductCallCount++;
-    return const [
-      PosProduct(
-        id: 1,
-        name: 'Test product',
-        code: '999999',
-        thumbnail: null,
-        unitPrice: 10,
-        currentStock: 5,
-        tax: 0,
-        taxModel: 'flat',
-        variation: null,
-      ),
-    ];
+    final q = query.toLowerCase();
+    return products.where((p) => p.code.contains(q) || p.name.toLowerCase().contains(q)).toList();
   }
 
-  // Shaped like the real GET /admin/pos/cart response (backend
-  // pos_service.py's _build_cart_item_dict): 'price'/'product_name', not
-  // 'unit_price'/'name'.
   @override
-  Future<Map<String, dynamic>> getCart() async => {
-        'items': _hasCartItem
-            ? [
-                {'product_id': 1, 'product_name': 'Test product', 'price': 10.0, 'quantity': 1},
-              ]
-            : [],
-        'total': _hasCartItem ? 10.0 : 0.0,
-      };
+  Future<Map<String, dynamic>> getCart() async => _cart();
 
   @override
-  Future<void> addToCart({required int productId, String? variant, int quantity = 1}) async {
-    _hasCartItem = true;
+  Future<Map<String, dynamic>> addToCart({required int productId, String? variant, int quantity = 1}) async {
+    addToCartCallCount++;
+    final product = products.firstWhere((p) => p.id == productId);
+    _items.add({
+      'id': 100 + _items.length,
+      'product_id': productId,
+      'product_name': product.name,
+      'price': product.unitPrice,
+      'quantity': quantity,
+      'variant': variant,
+    });
+    return _cart();
   }
+
+  @override
+  Future<Map<String, dynamic>> updateQuantity(int itemId, int quantity) async {
+    updateQuantityCallCount++;
+    _items.firstWhere((i) => i['id'] == itemId)['quantity'] = quantity;
+    return _cart();
+  }
+
+  @override
+  Future<Map<String, dynamic>> removeItem(int itemId) async {
+    _items.removeWhere((i) => i['id'] == itemId);
+    return _cart();
+  }
+
+  @override
+  Future<void> holdCart() async {
+    holdCallCount++;
+    _items.clear();
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> heldCarts() async => [];
 
   @override
   Future<List<PosProduct>> searchProductOffline(String query) async => [];
@@ -156,196 +186,256 @@ class FakePosRepository extends PosRepository {
     lastPaidAmount = paidAmount;
     lastChangeAmount = changeAmount;
     lastCashAmount = cashAmount;
-    return {};
+    _items.clear();
+    return {
+      'order': {'id': 42},
+    };
   }
 
   @override
   Future<void> placeOrderOffline(Map<String, dynamic> cart, {double? paidAmount}) async {
     placeOrderOfflineCallCount++;
     lastOfflineCart = cart;
+    lastPaidAmount = paidAmount;
   }
 }
 
+const _testProduct = PosProduct(
+  id: 1,
+  name: 'Test product',
+  code: '999999',
+  thumbnail: null,
+  unitPrice: 10,
+  currentStock: 5,
+  tax: 0,
+  taxModel: 'flat',
+  variation: null,
+);
+
+class FakeShiftRepository extends ShiftRepository {
+  FakeShiftRepository({required this.open})
+      : super(
+          apiClient: ApiClient(
+            dio: Dio(),
+            credentialStore: CredentialStore(secureStorage: FakeSecureStorage(), iterations: 1, memoryPowerOf2: 8),
+          ),
+        );
+
+  bool open;
+
+  @override
+  Future<ShiftStatus> status() async => ShiftStatus(open: open);
+
+  @override
+  Future<ShiftPayout> payoutPreview() async =>
+      const ShiftPayout(wageAmount: 0, commissionAmount: 0, totalAmount: 0, applicablePercent: 0);
+}
+
+Future<void> _pumpPos(
+  WidgetTester tester,
+  FakePosRepository repository,
+  ConnectivityService connectivity, {
+  ShiftController? shiftController,
+}) async {
+  await tester.binding.setSurfaceSize(const Size(1400, 900));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(
+    MaterialApp(
+      home: PosScreen(
+        repository: repository,
+        connectivityService: connectivity,
+        receiptPrinterService: _fakeReceiptPrinterService(),
+        shiftController: shiftController,
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+/// A barcode scanner types the code into the focused search field and
+/// presses Enter.
+Future<void> _scan(WidgetTester tester, String code) async {
+  await tester.enterText(find.byType(TextField).first, code);
+  await tester.testTextInput.receiveAction(TextInputAction.done);
+  await tester.pumpAndSettle();
+}
+
+ConnectivityService _online() =>
+    ConnectivityService(connectivitySource: FakeConnectivitySource([ConnectivityResult.wifi]));
+
+Future<void> _openPayment(WidgetTester tester) async {
+  await tester.tap(find.widgetWithText(FilledButton, 'Оформить заказ'));
+  await tester.pumpAndSettle();
+}
+
+Finder _confirmButton() =>
+    find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, 'Оформить заказ'));
+
 void main() {
-  testWidgets(
-    'typing a query and pressing Enter once calls searchProduct exactly once',
-    (WidgetTester tester) async {
-      final repository = FakePosRepository();
-      final connectivityService = ConnectivityService(
-        connectivitySource: FakeConnectivitySource([ConnectivityResult.wifi]),
-      );
+  testWidgets('scanning an exact barcode searches once, adds the product and clears the search field',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
 
-      // The cart panel's payment-method dropdown overflows at the default
-      // test surface size — unrelated to what this test checks — so use a
-      // wider surface, matching this screen's real desktop usage.
-      await tester.binding.setSurfaceSize(const Size(1400, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+    await _scan(tester, '999999');
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
-        ),
-      );
-      await tester.pumpAndSettle();
+    expect(repository.searchProductCallCount, 1);
+    expect(repository.addToCartCallCount, 1);
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isEmpty);
+    expect(find.text('Test product'), findsOneWidget); // in the order list
+  });
 
-      // Mirrors a single real keypress sequence: on desktop, each character
-      // key reaches the focused field via two independent channels — the
-      // raw hardware KeyEvent (feeds the wedge listener's buffer via
-      // _onKeyEvent) and the platform text-input protocol (updates the
-      // TextField's displayed value, driving onSubmitted). Both must be
-      // driven here to reproduce that coupling.
-      await tester.enterText(find.byType(TextField), '999999');
-      for (final digit in '999999'.split('')) {
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
-      }
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.pump();
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
+  testWidgets('adding the same product again bumps its quantity instead of a second line',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
 
-      expect(repository.searchProductCallCount, 1);
-    },
-  );
+    await _scan(tester, '999999');
+    await _scan(tester, '999999');
 
-  testWidgets(
-    'when offline, the payment-method picker shows only the cash option',
-    (WidgetTester tester) async {
-      final repository = FakePosRepository();
-      final connectivityService = ConnectivityService(
-        connectivitySource: FakeConnectivitySource([ConnectivityResult.none]),
-      );
+    expect(repository.addToCartCallCount, 1);
+    expect(repository.updateQuantityCallCount, 1);
+    expect(find.text('Test product'), findsOneWidget);
+    expect(find.text('2'), findsOneWidget);
+  });
 
-      await tester.binding.setSurfaceSize(const Size(1400, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+  testWidgets('typing searches live, and Enter on an exact name adds it', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'test');
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pumpAndSettle();
+    expect(repository.searchProductCallCount, 1);
+    expect(find.byType(ListTile), findsOneWidget); // search result shown, not auto-added
+    expect(repository.addToCartCallCount, 0);
 
-      await tester.tap(find.byType(DropdownButton<String>));
-      await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'Test product');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(repository.addToCartCallCount, 1);
+  });
 
-      expect(find.text('Наличные'), findsWidgets);
-      expect(find.text('Карта (терминал)'), findsNothing);
-    },
-  );
+  testWidgets('cash payment needs the received amount, then sends paid amount and change',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999');
 
-  testWidgets(
-    'when connectivity drops mid-session, checkout queues offline instead of calling online placeOrder',
-    (WidgetTester tester) async {
-      final repository = FakePosRepository();
-      final connectivitySource = FakeConnectivitySource([ConnectivityResult.wifi]);
-      final connectivityService = ConnectivityService(connectivitySource: connectivitySource);
+    await _openPayment(tester);
+    await tester.tap(find.text('Наличные'));
+    await tester.pumpAndSettle();
 
-      await tester.binding.setSurfaceSize(const Size(1400, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+    // Nothing received yet - checkout can't continue.
+    expect(tester.widget<FilledButton>(_confirmButton()).onPressed, isNull);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
-        ),
-      );
-      await tester.pumpAndSettle();
+    await tester.tap(find.text('500'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('490'), findsOneWidget); // change shown
 
-      // Search and add a product to the cart while still online.
-      await tester.enterText(find.byType(TextField), '999999');
-      for (final digit in '999999'.split('')) {
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
-      }
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.pump();
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
 
-      await tester.tap(find.byType(ListTile).first);
-      await tester.pumpAndSettle();
+    expect(repository.placeOrderCallCount, 1);
+    expect(repository.lastPaymentMethod, 'cash_on_delivery');
+    expect(repository.lastPaidAmount, 500.0);
+    expect(repository.lastChangeAmount, 490.0);
+  });
 
-      // The venue's wifi drops mid-session, after the screen's initial
-      // connectivity check — simulated via the fake's emit(), the same
-      // helper a real `onlineStream` subscriber would react to.
-      connectivitySource.emit([ConnectivityResult.none]);
+  testWidgets('"Без сдачи" fills in the exact order total', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999');
 
-      await tester.tap(find.widgetWithText(ElevatedButton, 'Оформить заказ'));
-      await tester.pumpAndSettle();
+    await _openPayment(tester);
+    await tester.tap(find.text('Наличные'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Без сдачи'));
+    await tester.pumpAndSettle();
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
 
-      expect(repository.placeOrderCallCount, 0);
-      expect(repository.placeOrderOfflineCallCount, 1);
+    expect(repository.lastPaidAmount, 10.0);
+    expect(repository.lastChangeAmount, 0.0);
+  });
 
-      // The queued items must be normalized to the offline cart item shape
-      // ('unit_price'/'name') the sync engine expects — passing the server
-      // cart's raw 'price'/'product_name' keys through unnormalized is what
-      // sent a null price to the backend and poisoned the whole outbox batch.
-      final items = repository.lastOfflineCart!['items'] as List;
-      expect(items.single, {
-        'product_id': 1,
-        'name': 'Test product',
-        'quantity': 1,
-        'unit_price': 10.0,
-      });
-    },
-  );
+  testWidgets('mixed payment splits a partial cash amount to card', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999');
 
-  testWidgets(
-    'selecting mixed payment defaults cash to the total, then splits a partial cash edit to card',
-    (WidgetTester tester) async {
-      final repository = FakePosRepository();
-      final connectivityService = ConnectivityService(
-        connectivitySource: FakeConnectivitySource([ConnectivityResult.wifi]),
-      );
+    await _openPayment(tester);
+    await tester.tap(find.text('Смешанная'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.widgetWithText(TextField, 'Наличными получено'), '4');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('6'), findsWidgets);
 
-      await tester.binding.setSurfaceSize(const Size(1400, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PosScreen(repository: repository, connectivityService: connectivityService, receiptPrinterService: _fakeReceiptPrinterService()),
-        ),
-      );
-      await tester.pumpAndSettle();
+    expect(repository.lastPaymentMethod, 'mixed');
+    expect(repository.lastCashAmount, 4.0);
+    expect(repository.lastPaidAmount, 4.0);
+    expect(repository.lastChangeAmount, 0.0);
+  });
 
-      // Search and add the one product (unit price 10, so cart total is
-      // 10.0) to the cart while online.
-      await tester.enterText(find.byType(TextField), '999999');
-      for (final digit in '999999'.split('')) {
-        await tester.sendKeyDownEvent(LogicalKeyboardKey.digit9, character: digit);
-        await tester.sendKeyUpEvent(LogicalKeyboardKey.digit9);
-      }
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      await tester.pump();
-      await tester.testTextInput.receiveAction(TextInputAction.done);
-      await tester.pumpAndSettle();
+  testWidgets('"Отложить" parks the current order', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999');
 
-      await tester.tap(find.byType(ListTile).first);
-      await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Отложить'));
+    await tester.pumpAndSettle();
 
-      await tester.tap(find.byType(DropdownButton<String>));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Смешанная оплата').last);
-      await tester.pumpAndSettle();
+    expect(repository.holdCallCount, 1);
+    expect(find.text('Заказ пуст'), findsOneWidget);
+  });
 
-      // Cash defaults to the full total (10.0), card covers nothing yet.
-      expect(find.text('Картой: 0.00'), findsOneWidget);
+  testWidgets('when connectivity drops mid-session, checkout queues the sale offline (cash only)',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    final connectivitySource = FakeConnectivitySource([ConnectivityResult.wifi]);
+    await _pumpPos(tester, repository, ConnectivityService(connectivitySource: connectivitySource));
+    await _scan(tester, '999999');
 
-      // Cashier edits cash down to 4 — the remainder (6) goes to card, no
-      // change since cash never exceeded the total.
-      await tester.enterText(find.widgetWithText(TextField, 'Наличными'), '4');
-      await tester.pumpAndSettle();
-      expect(find.text('Картой: 6.00'), findsOneWidget);
-      expect(find.textContaining('Сдача'), findsNothing);
+    connectivitySource.emit([ConnectivityResult.none]);
 
-      await tester.tap(find.widgetWithText(ElevatedButton, 'Оформить заказ'));
-      await tester.pumpAndSettle();
+    await _openPayment(tester);
+    // Card / mixed need a connection.
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Картой')).onPressed, isNull);
+    await tester.tap(find.text('Без сдачи'));
+    await tester.pumpAndSettle();
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
 
-      expect(repository.placeOrderCallCount, 1);
-      expect(repository.lastPaymentMethod, 'mixed');
-      expect(repository.lastCashAmount, 4.0);
-      expect(repository.lastPaidAmount, 4.0);
-      expect(repository.lastChangeAmount, 0.0);
-    },
-  );
+    expect(repository.placeOrderCallCount, 0);
+    expect(repository.placeOrderOfflineCallCount, 1);
+    // Normalized to the offline cart shape the sync engine expects.
+    final items = repository.lastOfflineCart!['items'] as List;
+    expect(items.single, {
+      'product_id': 1,
+      'name': 'Test product',
+      'quantity': 1,
+      'unit_price': 10.0,
+    });
+  });
+
+  testWidgets('checkout is blocked until a shift is open', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    final shiftRepository = FakeShiftRepository(open: false);
+    final shiftController = ShiftController(repository: shiftRepository);
+    await shiftController.refresh();
+    await _pumpPos(tester, repository, _online(), shiftController: shiftController);
+    await _scan(tester, '999999');
+
+    FilledButton checkoutButton() => tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Оформить заказ'));
+    expect(checkoutButton().onPressed, isNull);
+    expect(find.textContaining('Смена не начата'), findsOneWidget);
+
+    shiftRepository.open = true;
+    await shiftController.refresh();
+    await tester.pumpAndSettle();
+    expect(checkoutButton().onPressed, isNotNull);
+  });
 }

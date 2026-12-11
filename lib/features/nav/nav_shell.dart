@@ -12,6 +12,8 @@ import 'package:pos_desktop/features/pos/pos_return_dialog.dart';
 import 'package:pos_desktop/features/pos/pos_screen.dart';
 import 'package:pos_desktop/features/printer_settings/printer_settings_dialog.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
+import 'package:pos_desktop/features/shift/shift_bar.dart';
+import 'package:pos_desktop/features/shift/shift_repository.dart';
 import 'package:pos_desktop/features/sync/needs_attention_banner.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
 
@@ -24,6 +26,7 @@ class NavShell extends StatefulWidget {
   const NavShell({
     super.key,
     required this.permissions,
+    this.warehouseIds = const [],
     required this.apiClient,
     required this.db,
     required this.connectivityService,
@@ -35,6 +38,9 @@ class NavShell extends StatefulWidget {
   });
 
   final List<String> permissions;
+
+  /// Warehouses the admin is pinned to (empty = unrestricted).
+  final List<int> warehouseIds;
   final ApiClient apiClient;
   final AppDatabase db;
   final ConnectivityService connectivityService;
@@ -71,6 +77,14 @@ Future<void> performLogout(AuthRepository authRepository, VoidCallback onLoggedO
 
 class _NavShellState extends State<NavShell> {
   int _selectedIndex = 0;
+  late final ShiftController _shiftController =
+      ShiftController(repository: ShiftRepository(apiClient: widget.apiClient));
+
+  @override
+  void dispose() {
+    _shiftController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -96,6 +110,7 @@ class _NavShellState extends State<NavShell> {
       appBar: _buildAppBar(),
       body: Column(
         children: [
+          ShiftBar(controller: _shiftController, warehouseIds: widget.warehouseIds),
           NeedsAttentionBanner(
             needsAttentionCount: widget.syncEngine.needsAttentionCount,
             onTap: _showAffectedSales,
@@ -152,7 +167,7 @@ class _NavShellState extends State<NavShell> {
         ),
         IconButton(
           icon: const Icon(Icons.logout),
-          tooltip: 'Завершить смену',
+          tooltip: 'Выйти из аккаунта',
           onPressed: _confirmEndShift,
         ),
       ],
@@ -163,11 +178,12 @@ class _NavShellState extends State<NavShell> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Завершить смену?'),
-        content: const Text('Текущая сессия будет закрыта. Понадобится повторный вход.'),
+        title: const Text('Выйти из аккаунта?'),
+        content: const Text('Сессия будет закрыта, понадобится повторный вход. '
+            'Смена при этом не завершается — для этого есть кнопка «Завершить смену».'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Завершить смену')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Выйти')),
         ],
       ),
     );
@@ -205,6 +221,7 @@ class _NavShellState extends State<NavShell> {
           repository: PosRepository(apiClient: widget.apiClient, db: widget.db),
           connectivityService: widget.connectivityService,
           receiptPrinterService: widget.receiptPrinterService,
+          shiftController: _shiftController,
         );
       case 'inventory_revision':
         // No revision-creation/selection UI exists in this plan (Tasks 17/18

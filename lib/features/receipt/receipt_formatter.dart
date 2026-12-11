@@ -49,6 +49,10 @@ List<String> buildReceiptLines(ReceiptData data, {required int charsPerLine}) {
     lines.add('Оплата $label:   ${data.total.toStringAsFixed(2)}');
   }
   if ((data.changeAmount ?? 0) > 0) {
+    final received = data.paymentMethod == 'mixed'
+        ? (data.cashAmount ?? 0) + data.changeAmount!
+        : data.total + data.changeAmount!;
+    lines.add('Получено наличными:   ${received.toStringAsFixed(2)}');
     lines.add('Сдача:                ${data.changeAmount!.toStringAsFixed(2)}');
   }
 

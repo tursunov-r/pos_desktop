@@ -32,16 +32,53 @@ class PosProduct {
   final dynamic variation;
 
   factory PosProduct.fromJson(Map<String, dynamic> json) => PosProduct(
-        id: json['id'] as int,
-        name: json['name'] as String,
-        code: json['code'] as String,
+        id: (json['id'] as num).toInt(),
+        name: json['name']?.toString() ?? '',
+        code: json['code']?.toString() ?? '',
         thumbnail: json['thumbnail'] as String?,
-        unitPrice: (json['unit_price'] as num).toDouble(),
-        currentStock: json['current_stock'] as int,
-        tax: (json['tax'] as num).toDouble(),
-        taxModel: json['tax_model'] as String,
+        unitPrice: (json['unit_price'] as num?)?.toDouble() ?? 0,
+        currentStock: (json['current_stock'] as num?)?.toInt() ?? 0,
+        tax: (json['tax'] as num?)?.toDouble() ?? 0,
+        taxModel: json['tax_model']?.toString() ?? 'exclude',
         variation: json['variation'],
       );
+
+  /// In-stock variants (`variation: [{type, qty, ...}]`) - when non-empty
+  /// the cashier must pick one before the product can go into the cart.
+  List<PosVariant> get inStockVariants {
+    var raw = variation;
+    if (raw is String && raw.isNotEmpty) {
+      try {
+        raw = jsonDecode(raw);
+      } catch (_) {
+        return const [];
+      }
+    }
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map>()
+        .map((v) => PosVariant(
+              type: v['type']?.toString() ?? '',
+              qty: (v['qty'] as num?)?.toInt() ?? 0,
+              price: (v['price'] as num?)?.toDouble(),
+            ))
+        .where((v) => v.type.isNotEmpty && v.qty > 0)
+        .toList();
+  }
+
+  bool get hasVariants {
+    final raw = variation;
+    if (raw is List) return raw.isNotEmpty;
+    if (raw is String) return raw.isNotEmpty && raw != '[]' && raw != 'null';
+    return false;
+  }
+}
+
+class PosVariant {
+  const PosVariant({required this.type, required this.qty, this.price});
+  final String type;
+  final int qty;
+  final double? price;
 }
 
 /// Thin wrapper over the existing `/admin/pos/*` REST endpoints (the same
@@ -69,6 +106,33 @@ class PosRepository {
     return response.data!;
   }
 
+  /// Every cart-mutating `/admin/pos/*` call answers with the updated cart.
+  Future<Map<String, dynamic>> addToCart({
+    required int productId,
+    String? variant,
+    int quantity = 1,
+  }) async {
+    final response = await _apiClient.post<Map<String, dynamic>>(
+      '/admin/pos/add-to-cart',
+      data: {
+        'product_id': productId,
+        'variant': variant,
+        'quantity': quantity,
+      },
+    );
+    return response.data!;
+  }
+
+  Future<Map<String, dynamic>> updateQuantity(int itemId, int quantity) async {
+    final response = await _apiClient.put<Map<String, dynamic>>(
+      '/admin/pos/quantity-update/$itemId',
+      data: {'quantity': quantity},
+    );
+    return response.data!;
+  }
+
+  /// Overrides the per-unit price of a cart line (e.g. to give a discount);
+  /// the server recalculates the cart totals. `PUT /admin/pos/price-update`.
   Future<Map<String, dynamic>> updatePrice(int itemId, double price) async {
     final response = await _apiClient.put<Map<String, dynamic>>(
       '/admin/pos/price-update/$itemId',
@@ -77,19 +141,29 @@ class PosRepository {
     return response.data!;
   }
 
-  Future<void> addToCart({
-    required int productId,
-    String? variant,
-    int quantity = 1,
-  }) async {
-    await _apiClient.post<Map<String, dynamic>>(
-      '/admin/pos/add-to-cart',
-      data: {
-        'product_id': productId,
-        'variant': variant,
-        'quantity': quantity,
-      },
-    );
+  Future<Map<String, dynamic>> removeItem(int itemId) async {
+    final response = await _apiClient.delete<Map<String, dynamic>>('/admin/pos/cart-remove/$itemId');
+    return response.data!;
+  }
+
+  /// Parks the current cart as a deferred ("отложенный") order and gives the
+  /// terminal a fresh empty cart.
+  Future<void> holdCart() async {
+    await _apiClient.post<dynamic>('/admin/pos/hold');
+  }
+
+  /// `[{id, customer_name, total, ...}]`
+  Future<List<Map<String, dynamic>>> heldCarts() async {
+    final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/order/view-hold-orders');
+    return ((response.data!['held_carts'] as List?) ?? const []).cast<Map<String, dynamic>>();
+  }
+
+  Future<void> resumeCart(int cartId) async {
+    await _apiClient.put<dynamic>('/admin/pos/order/resume/$cartId');
+  }
+
+  Future<void> discardCart(int cartId) async {
+    await _apiClient.delete<dynamic>('/admin/pos/order/cancel-order/$cartId');
   }
 
   /// `payment_method` must be one of the values `PosPlaceOrderRequest`

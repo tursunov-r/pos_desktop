@@ -247,11 +247,11 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
           stat('Наличными', report['cash_total']),
           stat('Картой', report['card_total']),
           stat('Выручка', report['revenue']),
-          stat('Себестоимость', report['cost_of_goods']),
+          // Cost of goods and net profit are deliberately not shown on the
+          // cashier terminal - management-only figures.
           stat('Зарплата выплачена', report['wages_paid']),
           stat('Прочие списания', report['other_withdrawals']),
           stat('Заказов', report['order_count']),
-          stat('Чистая прибыль', report['net_profit']),
         ],
       ),
       const Divider(height: 24),
