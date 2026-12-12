@@ -2,20 +2,19 @@ import 'dart:io';
 
 // window_manager 0.7's default export moved to a `nativeapi`-based rewrite;
 // `legacy.dart` keeps the 0.5.x `windowManager` singleton API this file uses
-// (ensureInitialized/setPreventClose/setFullScreen/destroy).
+// (ensureInitialized/setFullScreen/focus/destroy).
 import 'package:window_manager/legacy.dart';
 
-/// Locks the desktop window into kiosk mode: opens fullscreen and refuses
-/// the OS close button/Alt+F4/Cmd+Q (`setPreventClose` makes those a no-op
-/// at the window_manager level, no listener needed), so the only way out is
-/// [exitApp] - called from the in-app "end shift, then exit" flow, which
-/// calls `windowManager.destroy()` directly rather than a close request. No-
+/// Kiosk mode: the window opens fullscreen (no title bar / taskbar). Alt+F4
+/// still closes the app on purpose - the operator must be able to get out
+/// without the in-app flow. Nothing is lost: offline data lives in the local
+/// database and is synced on the next start. No-
 /// op on platforms window_manager doesn't support (web, mobile) - this
 /// project only ships desktop builds, but `flutter test` runs on the host
 /// platform's "native" target too.
 class KioskWindowService {
-  /// Kiosk lock is on by default (production cash register). Build with
-  /// `--dart-define=KIOSK=false` for a normal window: closable with Alt+F4,
+  /// Kiosk (fullscreen) is on by default (production cash register). Build
+  /// with `--dart-define=KIOSK=false` for a normal resizable window with the
   /// taskbar (and its keyboard-layout indicator) visible.
   static const bool kioskEnabled =
       bool.fromEnvironment('KIOSK', defaultValue: true);
@@ -25,13 +24,11 @@ class KioskWindowService {
   Future<void> enterKioskMode() async {
     if (!_isSupportedPlatform || !kioskEnabled) return;
     await windowManager.ensureInitialized();
-    await windowManager.setPreventClose(true);
     await windowManager.setFullScreen(true);
     await windowManager.focus();
   }
 
-  /// The deliberate "Выйти" action - bypasses `setPreventClose` entirely
-  /// instead of sending a close request that would just be swallowed.
+  /// The in-app "Выйти" action.
   Future<void> exitApp() async {
     if (!_isSupportedPlatform) {
       exit(0);
