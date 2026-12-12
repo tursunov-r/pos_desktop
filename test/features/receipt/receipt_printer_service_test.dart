@@ -168,7 +168,6 @@ void main() {
       );
       final result = await service.printReceipt(
         items: sampleItems,
-        discount: 0,
         total: 15.0,
         paymentMethod: 'cash_on_delivery',
         receiptNumber: '1',
@@ -190,7 +189,6 @@ void main() {
 
       final result = await service.printReceipt(
         items: sampleItems,
-        discount: 0,
         total: 15.0,
         paymentMethod: 'cash_on_delivery',
         receiptNumber: '1',
@@ -214,7 +212,6 @@ void main() {
 
       final result = await service.printReceipt(
         items: sampleItems,
-        discount: 0,
         total: 15.0,
         paymentMethod: 'cash_on_delivery',
         receiptNumber: '1',

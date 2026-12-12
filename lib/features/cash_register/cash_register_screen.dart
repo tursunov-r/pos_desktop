@@ -1,6 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/format/money.dart';
+import '../shift/shift_repository.dart' show apiErrorMessage;
 import 'cash_register_repository.dart';
+
+double? _parseAmount(String v) => double.tryParse(v.replaceAll(RegExp(r'\s'), '').replaceAll(',', '.'));
+
+String _money(dynamic v) => v is num ? formatMoney(v) : '${v ?? '—'}';
 
 const _withdrawalCategories = ['инкассация', 'другое'];
 const _periods = {
@@ -11,7 +17,7 @@ const _periods = {
   'year': 'Текущий год',
 };
 const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата'};
-const _statusLabels = {'completed': 'Выполнено', 'pending': 'В ожидании', 'approved': 'Одобрено', 'denied': 'Отклонено'};
+const _statusLabels = {'completed': 'Выполнено', 'pending': 'В ожидании', 'approved': 'Одобрено', 'rejected': 'Отклонено'};
 
 /// The terminal's own cash register (whichever warehouse the admin's
 /// current shift is pinned to) with its finance report, recount and
@@ -64,9 +70,9 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
         _registerData = registerData;
         _financeReport = financeReport;
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Не удалось загрузить кассу');
+      setState(() => _error = apiErrorMessage(e, 'Не удалось загрузить кассу'));
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -97,8 +103,11 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
       ),
     );
     if (confirmed != true) return;
-    final newBalance = double.tryParse(controller.text);
-    if (newBalance == null) return;
+    final newBalance = _parseAmount(controller.text);
+    if (newBalance == null || newBalance < 0) {
+      setState(() => _error = 'Введите фактический остаток');
+      return;
+    }
     try {
       final result = await widget.repository.recount(_ownerType!, _ownerId!, newBalance, noteController.text);
       await _load();
@@ -106,14 +115,14 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
       final isShortage = result['is_shortage'] == true;
       final difference = (result['difference'] as num?) ?? 0;
       final message = isShortage
-          ? 'Недостача: ${result['shortage_amount']}'
+          ? 'Недостача: ${_money(result['shortage_amount'])}'
           : difference > 0
-              ? 'Излишек: $difference'
+              ? 'Излишек: ${_money(difference)}'
               : 'Остаток совпал, расхождений нет';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Не удалось выполнить пересчёт');
+      setState(() => _error = apiErrorMessage(e, 'Не удалось выполнить пересчёт'));
     }
   }
 
@@ -140,7 +149,12 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                 items: _withdrawalCategories.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
                 onChanged: (v) => setDialogState(() => category = v ?? category),
               ),
-              TextField(controller: commentController, decoration: const InputDecoration(labelText: 'Комментарий')),
+              TextField(
+                controller: commentController,
+                decoration: InputDecoration(
+                  labelText: category == 'другое' ? 'Комментарий (обязательно)' : 'Комментарий',
+                ),
+              ),
             ],
           ),
           actions: [
@@ -151,15 +165,27 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
       ),
     );
     if (confirmed != true) return;
-    final amount = double.tryParse(amountController.text);
-    if (amount == null) return;
+    final amount = _parseAmount(amountController.text);
+    if (amount == null || amount <= 0) {
+      setState(() => _error = 'Введите сумму выдачи');
+      return;
+    }
+    // Backend rule: category "другое" must say what the money is for.
+    if (category == 'другое' && commentController.text.trim().isEmpty) {
+      setState(() => _error = 'Для категории «другое» нужен комментарий');
+      return;
+    }
     try {
       await widget.repository.requestWithdrawal(_ownerType!, _ownerId!, amount, category, commentController.text);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Запрос на выдачу отправлен')));
-    } catch (_) {
+      setState(() => _error = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Запрос на выдачу отправлен — ждёт подтверждения старшим администратором')),
+      );
+      await _load();
+    } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Не удалось отправить запрос');
+      setState(() => _error = apiErrorMessage(e, 'Не удалось отправить запрос'));
     }
   }
 
@@ -178,7 +204,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                   if (_financeReport != null) ..._buildFinanceSection(),
                   if (_registerData != null) ...[
                     Text(
-                      'Баланс: ${_registerData!['register']['balance']}',
+                      'Баланс: ${_money(_registerData!['register']['balance'])}',
                       style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
                     ),
                     const SizedBox(height: 12),
@@ -194,7 +220,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                     for (final txn in (_registerData!['transactions'] as List).cast<Map<String, dynamic>>())
                       ListTile(
                         title: Text(
-                          '${_typeLabels[txn['type']] ?? txn['type']}: ${txn['amount']} '
+                          '${_typeLabels[txn['type']] ?? txn['type']}: ${_money(txn['amount'])} '
                           '(${_statusLabels[txn['status']] ?? txn['status']})',
                         ),
                         subtitle: Text([
@@ -202,7 +228,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                           if (txn['decided_by_admin_name'] != null) 'Решил: ${txn['decided_by_admin_name']}',
                           if (txn['reason'] != null) '${txn['reason']}',
                         ].join(' · ')),
-                        trailing: Text('${txn['balance_after'] ?? ''}'),
+                        trailing: Text(txn['balance_after'] == null ? '' : _money(txn['balance_after'])),
                       ),
                   ],
                 ],
@@ -213,7 +239,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
 
   List<Widget> _buildFinanceSection() {
     final report = _financeReport!;
-    Widget stat(String label, dynamic value) => SizedBox(
+    Widget stat(String label, dynamic value, {bool money = true}) => SizedBox(
           width: 170,
           child: Padding(
             padding: const EdgeInsets.only(bottom: 10),
@@ -221,7 +247,8 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(label, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
-                Text('$value', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                Text(money ? _money(value) : '${value ?? '—'}',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
               ],
             ),
           ),
@@ -251,7 +278,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
           // cashier terminal - management-only figures.
           stat('Зарплата выплачена', report['wages_paid']),
           stat('Прочие списания', report['other_withdrawals']),
-          stat('Заказов', report['order_count']),
+          stat('Заказов', report['order_count'], money: false),
         ],
       ),
       const Divider(height: 24),

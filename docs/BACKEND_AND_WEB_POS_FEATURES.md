@@ -567,11 +567,12 @@ pos_desktop не меняет — `shift_repository.dart`/`shift_bar.dart` чи�
   - `ReceiptLine(name, quantity, unitPrice, originalPrice?, discountPercent?)`,
     `hasItemDiscount` = `originalPrice != null && originalPrice! > unitPrice`.
   - `ReceiptData(shopName, shopAddress?, shopPhone?, items, discount, total,
-    paymentMethod, cashAmount?, cardAmount?, changeAmount?, receiptNumber,
-    timestamp)` — `discount` тут ОДНО число (не разбивка на
-    item/ext/coupon — на термочеке их не разделяют отдельными строками, в
-    отличие от веба), `timestamp` — уже готовый `DateTime` в МЕСТНОМ времени
-    устройства (конвертация делается ДО создания `ReceiptData`, не внутри).
+    paymentMethod, cashAmount?, cardAmount?, paidAmount?, changeAmount?,
+    receiptNumber, timestamp)` — вместо одного `discount` теперь та же
+    разбивка, что и в вебе: `cartSubtotal` / `itemDiscount` / `extDiscount` /
+    `couponDiscount` (строки "Скидка на товары" / "Скидка на чек" / "Купон",
+    каждая только если > 0); `timestamp` — уже готовый `DateTime` в МЕСТНОМ
+    времени устройства (конвертация делается ДО создания `ReceiptData`, не внутри).
   - `subtotal` — геттер, сумма `lineTotal` по всем строкам.
 - **`receipt_formatter.dart`** — `buildReceiptLines(data, {charsPerLine})` →
   `List<String>`: шапка (название/адрес/телефон магазина) → дата+время+номер
@@ -630,3 +631,26 @@ pos_desktop не меняет — `shift_repository.dart`/`shift_bar.dart` чи�
    "показывает 0, хотя бэк отдаёт верно".
 3. Если фича требует новой бэкенд-логики — она описывается здесь ПЕРЕД тем, как
    писать Flutter-код, а не выводится из UI веба.
+
+---
+
+## 9. pos_desktop — что приведено к общему стандарту
+
+- **Чек** (раздел 7): сводка `Подытог / Скидка на товары / Скидка на чек / Купон /
+  Итого / Оплата: <метка>`, затем `Наличными`/`Картой` (только mixed),
+  `Получено наличными: paid_amount` (если `cash_amount > 0`), `Сдача:
+  bring_change_amount`. Итоги и разбивка оплаты берутся из `order` ответа
+  `order-place`, позиции и скидки — из снэпшота корзины до оформления; для
+  офлайн-продажи — из того, что кассир ввёл в диалоге оплаты.
+- **Корзина** (раздел 4): добавлены `PUT /update-discount` (скидка на весь чек,
+  `flat`/`percent`, 0 — убрать) и `POST/DELETE /coupon-discount`. Итоги на экране
+  показываются той же разбивкой, что и на чеке.
+- **Касса** (раздел 2): статус `rejected` (не `denied`), категория "другое"
+  требует комментарий ещё на клиенте, ошибки показывают `message`/`detail` бэка.
+- **Выплата ЗП** (раздел 3): `finish-work` только создаёт `AdminPayout`
+  (`is_paid=False`) — UI пишет "Выплата оформлена… наличные выдаются из кассы после
+  подтверждения старшим администратором", а не "выдать наличными".
+- **PIN** — строго 4 цифры, автосабмит на 4-й, ввод с физической клавиатуры
+  (верхний ряд и numpad в любой раскладке, Backspace/Delete, Esc — назад).
+- Не портировано: `change-customer` / `customer/add`, `quick-products` (в вебе
+  `AdminPos.vue` по этому документу не описаны).

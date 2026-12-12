@@ -27,6 +27,7 @@ class NavShell extends StatefulWidget {
     super.key,
     required this.permissions,
     this.warehouseIds = const [],
+    this.adminName,
     required this.apiClient,
     required this.db,
     required this.connectivityService,
@@ -41,6 +42,9 @@ class NavShell extends StatefulWidget {
 
   /// Warehouses the admin is pinned to (empty = unrestricted).
   final List<int> warehouseIds;
+
+  /// The logged-in admin's name - shown as "Продавец" on the POS screen.
+  final String? adminName;
   final ApiClient apiClient;
   final AppDatabase db;
   final ConnectivityService connectivityService;
@@ -222,6 +226,7 @@ class _NavShellState extends State<NavShell> {
           connectivityService: widget.connectivityService,
           receiptPrinterService: widget.receiptPrinterService,
           shiftController: _shiftController,
+          sellerName: widget.adminName,
         );
       case 'inventory_revision':
         // No revision-creation/selection UI exists in this plan (Tasks 17/18

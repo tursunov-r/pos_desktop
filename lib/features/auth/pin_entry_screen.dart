@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/auth/account_directory.dart';
@@ -32,16 +33,70 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
   String _pin = '';
   bool _loading = false;
   String? _error;
+  final _focusNode = FocusNode(debugLabel: 'pin-pad');
 
-  static const _maxPinLength = 6;
+  /// PINs are exactly 4 digits - the pad submits as soon as the 4th digit
+  /// is entered, like a phone lock screen.
+  static const pinLength = 4;
+
+  static final _digitKeys = <LogicalKeyboardKey, String>{
+    LogicalKeyboardKey.digit0: '0',
+    LogicalKeyboardKey.digit1: '1',
+    LogicalKeyboardKey.digit2: '2',
+    LogicalKeyboardKey.digit3: '3',
+    LogicalKeyboardKey.digit4: '4',
+    LogicalKeyboardKey.digit5: '5',
+    LogicalKeyboardKey.digit6: '6',
+    LogicalKeyboardKey.digit7: '7',
+    LogicalKeyboardKey.digit8: '8',
+    LogicalKeyboardKey.digit9: '9',
+    LogicalKeyboardKey.numpad0: '0',
+    LogicalKeyboardKey.numpad1: '1',
+    LogicalKeyboardKey.numpad2: '2',
+    LogicalKeyboardKey.numpad3: '3',
+    LogicalKeyboardKey.numpad4: '4',
+    LogicalKeyboardKey.numpad5: '5',
+    LogicalKeyboardKey.numpad6: '6',
+    LogicalKeyboardKey.numpad7: '7',
+    LogicalKeyboardKey.numpad8: '8',
+    LogicalKeyboardKey.numpad9: '9',
+  };
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  /// Physical keyboard: digits (top row or numpad, any layout), Backspace /
+  /// Delete to erase, Escape to go back to the account list.
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final digit = _digitKeys[key] ??
+        (event.character != null && RegExp(r'^[0-9]$').hasMatch(event.character!) ? event.character : null);
+    if (digit != null) {
+      _onDigit(digit);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.backspace || key == LogicalKeyboardKey.delete) {
+      _onBackspace();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      widget.onBack();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   void _onDigit(String digit) {
-    if (_pin.length >= _maxPinLength || _loading) return;
+    if (_pin.length >= pinLength || _loading) return;
     setState(() {
       _pin += digit;
       _error = null;
     });
-    if (_pin.length >= 4) _trySubmitSoon();
+    if (_pin.length == pinLength) _submit();
   }
 
   void _onBackspace() {
@@ -49,16 +104,8 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
     setState(() => _pin = _pin.substring(0, _pin.length - 1));
   }
 
-  // A 4-digit PIN submits itself as soon as it's typed, like a phone lock
-  // screen - admins typing 5-6 digit PINs get a short grace window via the
-  // "Войти" button instead of guessing when it'll auto-submit.
-  Future<void> _trySubmitSoon() async {
-    if (_pin.length != 4) return;
-    await _submit();
-  }
-
   Future<void> _submit() async {
-    if (_pin.isEmpty || _loading) return;
+    if (_pin.length != pinLength || _loading) return;
     setState(() {
       _loading = true;
       _error = null;
@@ -73,14 +120,21 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
         _error = 'Неверный PIN';
         _pin = '';
       });
+      _focusNode.requestFocus();
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: _onKey,
+      child: Scaffold(
       body: SafeArea(
         child: Center(
+          child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 16),
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 360),
             child: Column(
@@ -105,7 +159,7 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    for (var i = 0; i < _maxPinLength; i++)
+                    for (var i = 0; i < pinLength; i++)
                       Container(
                         width: 16,
                         height: 16,
@@ -127,6 +181,9 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
                 const SizedBox(height: 24),
                 _buildKeypad(),
                 const SizedBox(height: 12),
+                Text('PIN из 4 цифр — можно вводить с клавиатуры',
+                    style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+                const SizedBox(height: 4),
                 TextButton(
                   onPressed: widget.onUseEmailInstead,
                   child: const Text('Войти по email и паролю'),
@@ -136,6 +193,8 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
           ),
         ),
       ),
+    ),
+    ),
     );
   }
 
@@ -162,7 +221,10 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
                     child: key.isEmpty
                         ? null
                         : OutlinedButton(
-                            onPressed: key == '⌫' ? _onBackspace : () => _onDigit(key),
+                            onPressed: () {
+                              key == '⌫' ? _onBackspace() : _onDigit(key);
+                              _focusNode.requestFocus();
+                            },
                             style: OutlinedButton.styleFrom(shape: const CircleBorder()),
                             child: Text(key, style: const TextStyle(fontSize: 20)),
                           ),

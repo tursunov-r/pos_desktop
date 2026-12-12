@@ -12,7 +12,7 @@ void main() {
       ReceiptLine(name: 'Молоко 1л', quantity: 2, unitPrice: 15.0),
       ReceiptLine(name: 'Хлеб', quantity: 1, unitPrice: 7.5),
     ],
-    discount: 2.5,
+    itemDiscount: 2.5,
     total: 35.0,
     paymentMethod: 'cash_on_delivery',
     receiptNumber: '1042',
@@ -37,8 +37,33 @@ void main() {
 
     test('includes discount and total', () {
       final lines = buildReceiptLines(data, charsPerLine: 32);
-      expect(lines.any((l) => l.contains('Скидка') && l.contains('2.50')), isTrue);
+      expect(lines.any((l) => l.startsWith('Скидка на товары:') && l.contains('2.50')), isTrue);
       expect(lines.any((l) => l.contains('Итого') && l.contains('35.00')), isTrue);
+    });
+
+    test('prints item / receipt / coupon discounts as separate rows, only when non-zero', () {
+      final lines = buildReceiptLines(
+        ReceiptData(
+          shopName: 'S',
+          items: data.items,
+          cartSubtotal: 37.5,
+          extDiscount: 3,
+          couponDiscount: 2,
+          total: 32.5,
+          paymentMethod: 'card_terminal',
+          cardAmount: 32.5,
+          receiptNumber: '1',
+          timestamp: data.timestamp,
+        ),
+        charsPerLine: 32,
+      );
+      expect(lines.any((l) => l.startsWith('Подытог:') && l.endsWith('37.50')), isTrue);
+      expect(lines.any((l) => l.startsWith('Скидка на товары')), isFalse);
+      expect(lines.any((l) => l.startsWith('Скидка на чек:') && l.endsWith('3.00')), isTrue);
+      expect(lines.any((l) => l.startsWith('Купон:') && l.endsWith('2.00')), isTrue);
+      expect(lines, contains('Оплата: картой'));
+      // Pure card: nothing about cash at all.
+      expect(lines.any((l) => l.contains('Получено') || l.contains('Сдача')), isFalse);
     });
 
     test('includes the receipt number and timestamp', () {
@@ -47,16 +72,15 @@ void main() {
       expect(lines.any((l) => l.contains('2026-12-09') && l.contains('14:30')), isTrue);
     });
 
-    test('shows the cash payment method and full amount', () {
+    test('shows the translated payment method', () {
       final lines = buildReceiptLines(data, charsPerLine: 32);
-      expect(lines.any((l) => l.contains('наличными') && l.contains('35.00')), isTrue);
+      expect(lines, contains('Оплата: наличными'));
     });
 
     test('for a mixed payment, shows both the cash and card shares, not the combined total', () {
       final mixed = ReceiptData(
         shopName: data.shopName,
         items: data.items,
-        discount: data.discount,
         total: data.total,
         paymentMethod: 'mixed',
         cashAmount: 20.0,
@@ -65,23 +89,26 @@ void main() {
         timestamp: data.timestamp,
       );
       final lines = buildReceiptLines(mixed, charsPerLine: 32);
-      expect(lines.any((l) => l.contains('наличными') && l.contains('20.00')), isTrue);
-      expect(lines.any((l) => l.contains('картой') && l.contains('15.00')), isTrue);
+      expect(lines, contains('Оплата: смешанная'));
+      expect(lines.any((l) => l.startsWith('Наличными:') && l.endsWith('20.00')), isTrue);
+      expect(lines.any((l) => l.startsWith('Картой:') && l.endsWith('15.00')), isTrue);
     });
 
     test('shows change only when change was given', () {
       final withChange = ReceiptData(
         shopName: data.shopName,
         items: data.items,
-        discount: data.discount,
         total: data.total,
         paymentMethod: 'cash_on_delivery',
+        cashAmount: 35.0,
+        paidAmount: 40.0,
         changeAmount: 5.0,
         receiptNumber: data.receiptNumber,
         timestamp: data.timestamp,
       );
       final lines = buildReceiptLines(withChange, charsPerLine: 32);
-      expect(lines.any((l) => l.contains('Сдача') && l.contains('5.00')), isTrue);
+      expect(lines.any((l) => l.startsWith('Получено наличными:') && l.endsWith('40.00')), isTrue);
+      expect(lines.any((l) => l.startsWith('Сдача:') && l.endsWith('5.00')), isTrue);
 
       final noChange = buildReceiptLines(data, charsPerLine: 32);
       expect(noChange.any((l) => l.contains('Сдача')), isFalse);

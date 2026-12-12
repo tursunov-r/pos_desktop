@@ -70,6 +70,8 @@ class _MyAppState extends State<MyApp> {
   // Warehouses the logged-in admin is pinned to - empty when unrestricted
   // or unknown (offline login); used by the shift-start warehouse picker.
   List<int> _warehouseIds = const [];
+  // Shown as "Продавец" on the POS screen.
+  String? _adminName;
   // Empty until `_loadAccounts()` resolves - a cold start (truly no cached
   // accounts) and the brief moment before a warm start's secure-storage
   // read resolves look identical, so both correctly render the full login
@@ -123,6 +125,7 @@ class _MyAppState extends State<MyApp> {
     setState(() {
       _permissions = result.permissions ?? [];
       _warehouseIds = result.warehouseIds ?? const [];
+      _adminName = result.name ?? _pendingPinAccount?.name;
       _pendingPinAccount = null;
       _showLoginForm = false;
     });
@@ -173,6 +176,7 @@ class _MyAppState extends State<MyApp> {
       return NavShell(
         permissions: _permissions!,
         warehouseIds: _warehouseIds,
+        adminName: _adminName,
         apiClient: _apiClient,
         db: _db,
         connectivityService: _connectivityService,

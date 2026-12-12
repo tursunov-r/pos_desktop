@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
+import 'package:pos_desktop/core/format/money.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/core/printer/printer_backend.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
@@ -111,18 +112,58 @@ class FakePosRepository extends PosRepository {
   double? lastPaidAmount;
   double? lastChangeAmount;
   final List<Map<String, dynamic>> _items = [];
+  double _extDiscount = 0;
+  String _extDiscountType = 'flat';
+  String? _couponCode;
+  String? lastExtDiscountType;
+
+  double _subtotal() => _items.fold(0.0, (s, i) => s + (i['price'] as double) * (i['quantity'] as int));
+
+  double _ext() => _extDiscountType == 'percent' ? _subtotal() * _extDiscount / 100 : _extDiscount;
+
+  double _coupon() => _couponCode == null ? 0 : 5;
 
   Map<String, dynamic> _cart() => {
-        'items': [for (final i in _items) Map<String, dynamic>.from(i)],
-        'subtotal': _total(),
+        'items': [
+          for (final i in _items)
+            {
+              ...i,
+              'discount_percent': ((i['original_price'] as double) - (i['price'] as double)) /
+                  (i['original_price'] as double) *
+                  100,
+            },
+        ],
+        'subtotal': _subtotal(),
         'tax': 0,
         'item_discount': 0,
-        'ext_discount': 0,
-        'coupon_discount': 0,
+        'ext_discount': _ext(),
+        'ext_discount_type': _extDiscountType,
+        'coupon_code': _couponCode,
+        'coupon_discount': _coupon(),
         'total': _total(),
       };
 
-  double _total() => _items.fold(0.0, (s, i) => s + (i['price'] as double) * (i['quantity'] as int));
+  double _total() => _subtotal() - _ext() - _coupon();
+
+  @override
+  Future<Map<String, dynamic>> updateCartDiscount(double amount, {required String type}) async {
+    _extDiscount = amount;
+    _extDiscountType = type;
+    lastExtDiscountType = type;
+    return _cart();
+  }
+
+  @override
+  Future<Map<String, dynamic>> applyCoupon(String code) async {
+    _couponCode = code;
+    return _cart();
+  }
+
+  @override
+  Future<Map<String, dynamic>> removeCoupon() async {
+    _couponCode = null;
+    return _cart();
+  }
 
   @override
   Future<List<PosProduct>> searchProduct(String query, {int page = 1, int limit = 20}) async {
@@ -143,6 +184,8 @@ class FakePosRepository extends PosRepository {
       'product_id': productId,
       'product_name': product.name,
       'price': product.unitPrice,
+      'original_price': product.unitPrice,
+      'product_code': product.code,
       'quantity': quantity,
       'variant': variant,
     });
@@ -154,6 +197,40 @@ class FakePosRepository extends PosRepository {
     updateQuantityCallCount++;
     _items.firstWhere((i) => i['id'] == itemId)['quantity'] = quantity;
     return _cart();
+  }
+
+  double? lastPrice;
+  double? lastPercent;
+  final List<PosProduct> quick = [];
+
+  @override
+  Future<Map<String, dynamic>> updatePrice(int itemId, double price) async {
+    lastPrice = price;
+    _items.firstWhere((i) => i['id'] == itemId)['price'] = price;
+    return _cart();
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateDiscountPercent(int itemId, double percent) async {
+    lastPercent = percent;
+    final item = _items.firstWhere((i) => i['id'] == itemId);
+    item['price'] = ((item['original_price'] as double) * (1 - percent / 100) * 100).roundToDouble() / 100;
+    return _cart();
+  }
+
+  @override
+  Future<List<PosProduct>> quickProducts() async => List.of(quick);
+
+  @override
+  Future<List<PosProduct>> addQuickProduct(int productId) async {
+    quick.add(products.firstWhere((p) => p.id == productId));
+    return List.of(quick);
+  }
+
+  @override
+  Future<List<PosProduct>> removeQuickProduct(int productId) async {
+    quick.removeWhere((p) => p.id == productId);
+    return List.of(quick);
   }
 
   @override
@@ -236,6 +313,7 @@ Future<void> _pumpPos(
   FakePosRepository repository,
   ConnectivityService connectivity, {
   ShiftController? shiftController,
+  String? sellerName,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1400, 900));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -246,6 +324,7 @@ Future<void> _pumpPos(
         connectivityService: connectivity,
         receiptPrinterService: _fakeReceiptPrinterService(),
         shiftController: shiftController,
+        sellerName: sellerName,
       ),
     ),
   );
@@ -271,7 +350,117 @@ Future<void> _openPayment(WidgetTester tester) async {
 Finder _confirmButton() =>
     find.descendant(of: find.byType(AlertDialog), matching: find.widgetWithText(FilledButton, 'Оформить заказ'));
 
+Finder _rowField(String key) => find.byKey(ValueKey(key));
+
 void main() {
+  testWidgets('order row: name + barcode, editable qty; price and % recalculate each other live',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository(products: const [
+      PosProduct(
+        id: 1,
+        name: 'Test product',
+        code: '999999',
+        thumbnail: null,
+        unitPrice: 200,
+        currentStock: 5,
+        tax: 0,
+        taxModel: 'flat',
+        variation: null,
+      ),
+    ]);
+    await _pumpPos(tester, repository, _online(), sellerName: 'Анна');
+    await _scan(tester, '999999');
+
+    expect(find.text('Test product'), findsOneWidget);
+    expect(find.text('999999'), findsOneWidget); // barcode under the name
+    expect(find.text('Анна'), findsOneWidget); // seller in the side panel
+
+    // Typing a price recalculates the % right away (before any server call).
+    await tester.enterText(_rowField('price'), '150');
+    await tester.pump();
+    expect(tester.widget<TextField>(_rowField('percent')).controller!.text, '25');
+    expect(repository.lastPrice, isNull);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(repository.lastPrice, 150);
+
+    // Typing a % recalculates the price from the ORIGINAL price (200), not 150.
+    await tester.enterText(_rowField('percent'), '10');
+    await tester.pump();
+    expect(tester.widget<TextField>(_rowField('price')).controller!.text, '180');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(repository.lastPercent, 10);
+    expect(find.text(formatMoney(180)), findsWidgets); // line total + Итого
+
+    // Quantity is a field too.
+    await tester.enterText(_rowField('qty'), '3');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(find.text(formatMoney(540)), findsWidgets);
+  });
+
+  testWidgets('quick products: add to the list via search, tap to put into the order',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Быстрые товары'));
+    await tester.pumpAndSettle();
+    final dialog = find.byType(AlertDialog);
+    await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), 'test');
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: dialog, matching: find.byIcon(Icons.add)));
+    await tester.pumpAndSettle();
+    expect(repository.quick, hasLength(1));
+
+    await tester.tap(find.descendant(of: dialog, matching: find.byIcon(Icons.close)).first, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(repository.quick, isEmpty);
+    await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), 'test');
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: dialog, matching: find.byIcon(Icons.add)));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.descendant(of: dialog, matching: find.byType(TextField)), '');
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.descendant(of: dialog, matching: find.text('Test product')));
+    await tester.pumpAndSettle();
+    expect(repository.addToCartCallCount, 1);
+    expect(find.textContaining('Добавлено в заказ'), findsOneWidget);
+  });
+
+  testWidgets('whole-receipt discount and coupon show up as separate total rows', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999');
+    await _scan(tester, '999999'); // subtotal 20
+
+    await tester.tap(find.text('Скидка на чек'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Процент, %'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)), '10');
+    await tester.tap(find.widgetWithText(FilledButton, 'Применить'));
+    await tester.pumpAndSettle();
+
+    expect(repository.lastExtDiscountType, 'percent');
+    expect(find.text('Подытог'), findsOneWidget);
+    expect(find.text('Скидка на чек'), findsNWidgets(2)); // button + total row
+
+    await tester.tap(find.text('Купон'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)), 'SALE5');
+    await tester.tap(find.widgetWithText(FilledButton, 'Применить'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Купон SALE5'), findsOneWidget);
+    expect(find.text('Убрать купон SALE5'), findsOneWidget);
+    expect(find.text(formatMoney(13)), findsOneWidget); // 20 - 2 - 5
+  });
+
   testWidgets('scanning an exact barcode searches once, adds the product and clears the search field',
       (WidgetTester tester) async {
     final repository = FakePosRepository();
@@ -385,11 +574,11 @@ void main() {
     await _pumpPos(tester, repository, _online());
     await _scan(tester, '999999');
 
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Отложить'));
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Отложить заказ'));
     await tester.pumpAndSettle();
 
     expect(repository.holdCallCount, 1);
-    expect(find.text('Заказ пуст'), findsOneWidget);
+    expect(find.textContaining('Заказ пуст'), findsOneWidget);
   });
 
   testWidgets('when connectivity drops mid-session, checkout queues the sale offline (cash only)',

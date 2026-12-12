@@ -101,6 +101,31 @@ class PosRepository {
     return products.map(PosProduct.fromJson).toList();
   }
 
+  /// The cashier's "быстрые товары" - `GET /admin/pos/quick-products`,
+  /// `{products: [...]}` in the same shape as search-product.
+  Future<List<PosProduct>> quickProducts() async {
+    final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/quick-products');
+    return _products(response.data);
+  }
+
+  /// `POST /admin/pos/quick-products {product_id}` - answers with the new list.
+  Future<List<PosProduct>> addQuickProduct(int productId) async {
+    final response = await _apiClient.post<Map<String, dynamic>>(
+      '/admin/pos/quick-products',
+      data: {'product_id': productId},
+    );
+    return _products(response.data);
+  }
+
+  /// `DELETE /admin/pos/quick-products/{product_id}` - answers with the new list.
+  Future<List<PosProduct>> removeQuickProduct(int productId) async {
+    final response = await _apiClient.delete<Map<String, dynamic>>('/admin/pos/quick-products/$productId');
+    return _products(response.data);
+  }
+
+  static List<PosProduct> _products(Map<String, dynamic>? data) =>
+      ((data?['products'] as List?) ?? const []).cast<Map<String, dynamic>>().map(PosProduct.fromJson).toList();
+
   Future<Map<String, dynamic>> getCart() async {
     final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/cart');
     return response.data!;
@@ -149,6 +174,31 @@ class PosRepository {
       '/admin/pos/discount-percent-update/$itemId',
       data: {'percent': percent},
     );
+    return response.data!;
+  }
+
+  /// Whole-cart ("на весь чек") discount. `PUT /admin/pos/update-discount`
+  /// with `{ext_discount, ext_discount_type: flat|percent}`; 0 removes it.
+  Future<Map<String, dynamic>> updateCartDiscount(double amount, {required String type}) async {
+    final response = await _apiClient.put<Map<String, dynamic>>(
+      '/admin/pos/update-discount',
+      data: {'ext_discount': amount, 'ext_discount_type': type},
+    );
+    return response.data!;
+  }
+
+  /// `POST /admin/pos/coupon-discount` `{code}`.
+  Future<Map<String, dynamic>> applyCoupon(String code) async {
+    final response = await _apiClient.post<Map<String, dynamic>>(
+      '/admin/pos/coupon-discount',
+      data: {'code': code},
+    );
+    return response.data!;
+  }
+
+  /// `DELETE /admin/pos/coupon-discount`.
+  Future<Map<String, dynamic>> removeCoupon() async {
+    final response = await _apiClient.delete<Map<String, dynamic>>('/admin/pos/coupon-discount');
     return response.data!;
   }
 

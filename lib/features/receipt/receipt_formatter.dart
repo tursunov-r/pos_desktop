@@ -42,26 +42,31 @@ List<String> buildReceiptLines(ReceiptData data, {required int charsPerLine}) {
   }
   lines.add(divider);
 
-  lines.add('Подытог:              ${data.subtotal.toStringAsFixed(2)}');
-  if (data.discount > 0) {
-    lines.add('Скидка:               ${data.discount.toStringAsFixed(2)}');
+  String row(String label, double value) {
+    final amount = value.toStringAsFixed(2);
+    final gap = charsPerLine - label.length - amount.length;
+    return '$label${' ' * (gap < 1 ? 1 : gap)}$amount';
   }
-  lines.add('Итого:                ${data.total.toStringAsFixed(2)}');
+
+  // Summary - same rows as the web receipt, each only when non-zero.
+  lines.add(row('Подытог:', data.subtotal));
+  if (data.itemDiscount > 0) lines.add(row('Скидка на товары:', data.itemDiscount));
+  if (data.extDiscount > 0) lines.add(row('Скидка на чек:', data.extDiscount));
+  if (data.couponDiscount > 0) lines.add(row('Купон:', data.couponDiscount));
+  lines.add(row('Итого:', data.total));
+  lines.add('Оплата: ${_paymentMethodLabels[data.paymentMethod] ?? data.paymentMethod}');
   lines.add(divider);
 
   if (data.paymentMethod == 'mixed') {
-    lines.add('Оплата наличными:     ${(data.cashAmount ?? 0).toStringAsFixed(2)}');
-    lines.add('Оплата картой:        ${(data.cardAmount ?? 0).toStringAsFixed(2)}');
-  } else {
-    final label = _paymentMethodLabels[data.paymentMethod] ?? data.paymentMethod;
-    lines.add('Оплата $label:   ${data.total.toStringAsFixed(2)}');
+    lines.add(row('Наличными:', data.cashAmount ?? 0));
+    lines.add(row('Картой:', data.cardAmount ?? 0));
+  }
+  if ((data.cashAmount ?? 0) > 0) {
+    final received = data.paidAmount ?? (data.cashAmount! + (data.changeAmount ?? 0));
+    lines.add(row('Получено наличными:', received));
   }
   if ((data.changeAmount ?? 0) > 0) {
-    final received = data.paymentMethod == 'mixed'
-        ? (data.cashAmount ?? 0) + data.changeAmount!
-        : data.total + data.changeAmount!;
-    lines.add('Получено наличными:   ${received.toStringAsFixed(2)}');
-    lines.add('Сдача:                ${data.changeAmount!.toStringAsFixed(2)}');
+    lines.add(row('Сдача:', data.changeAmount!));
   }
 
   return lines;

@@ -203,10 +203,11 @@ class _ShiftBarState extends State<ShiftBar> {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('Выплата зафиксирована'),
+          title: const Text('Выплата оформлена'),
           content: Text(
             result.totalAmount > 0
-                ? 'Выдать продавцу наличными: ${formatMoney(result.totalAmount)}'
+                ? 'К выдаче: ${formatMoney(result.totalAmount)}.\n'
+                    'Наличные выдаются из кассы склада после подтверждения старшим администратором.'
                 : 'Начислений к выдаче нет.',
             style: const TextStyle(fontSize: 18),
           ),
@@ -285,7 +286,7 @@ class _ShiftBarState extends State<ShiftBar> {
               OutlinedButton.icon(
                 onPressed: _busy ? null : _issuePayout,
                 icon: const Icon(Icons.payments_outlined),
-                label: const Text('Выдать ЗП'),
+                label: const Text('Оформить выплату'),
               ),
               const SizedBox(width: 8),
             ],
@@ -343,17 +344,17 @@ class _PayoutDialog extends StatelessWidget {
             if (preview.totalAmount <= 0)
               const Padding(
                 padding: EdgeInsets.only(top: 8),
-                child: Text('Начислять нечего — за сегодня уже выплачено или равно нулю.'),
+                child: Text('Начислять нечего — за сегодня уже всё оформлено или начислений нет.'),
               ),
           ],
         ),
       ),
       actions: [
         if (preview.totalAmount > 0)
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Выдать позже')),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Позже')),
         FilledButton(
           onPressed: () => Navigator.pop(context, preview.totalAmount > 0),
-          child: Text(preview.totalAmount > 0 ? 'Выдать наличными' : 'OK'),
+          child: Text(preview.totalAmount > 0 ? 'Оформить выплату' : 'OK'),
         ),
       ],
     );

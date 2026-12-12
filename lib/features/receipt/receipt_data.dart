@@ -30,11 +30,15 @@ class ReceiptData {
     this.shopAddress,
     this.shopPhone,
     required this.items,
-    required this.discount,
+    this.cartSubtotal,
+    this.itemDiscount = 0,
+    this.extDiscount = 0,
+    this.couponDiscount = 0,
     required this.total,
     required this.paymentMethod,
     this.cashAmount,
     this.cardAmount,
+    this.paidAmount,
     this.changeAmount,
     required this.receiptNumber,
     required this.timestamp,
@@ -44,7 +48,18 @@ class ReceiptData {
   final String? shopAddress;
   final String? shopPhone;
   final List<ReceiptLine> items;
-  final double discount;
+
+  /// `cart.subtotal` from the snapshot taken before `order-place` (null for
+  /// an offline sale - then the sum of the lines is used).
+  final double? cartSubtotal;
+
+  /// `cart.item_discount` / `cart.ext_discount` / `cart.coupon_discount` -
+  /// printed as separate lines, same summary as the web receipt.
+  final double itemDiscount;
+  final double extDiscount;
+  final double couponDiscount;
+
+  /// `order.order_amount`.
   final double total;
 
   /// 'cash_on_delivery' | 'card_terminal' | 'mixed' — matches the backend's
@@ -52,6 +67,12 @@ class ReceiptData {
   final String paymentMethod;
   final double? cashAmount;
   final double? cardAmount;
+
+  /// `order.paid_amount` - cash actually handed over (for mixed: the cash
+  /// part only).
+  final double? paidAmount;
+
+  /// `order.bring_change_amount`.
   final double? changeAmount;
 
   /// The real order id once synced, or a locally-generated reference for
@@ -59,5 +80,5 @@ class ReceiptData {
   final String receiptNumber;
   final DateTime timestamp;
 
-  double get subtotal => items.fold(0, (sum, item) => sum + item.lineTotal);
+  double get subtotal => cartSubtotal ?? items.fold(0, (sum, item) => sum + item.lineTotal);
 }

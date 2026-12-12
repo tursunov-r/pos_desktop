@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/connectivity/connectivity_service.dart';
@@ -10,6 +12,7 @@ import '../shift/shift_bar.dart';
 import '../shift/shift_repository.dart' show apiErrorMessage;
 import 'payment_dialog.dart';
 import 'pos_repository.dart';
+import 'quick_products_dialog.dart';
 
 /// One row of the order list, whichever cart (server or offline) it came from.
 class _CartLine {
@@ -32,19 +35,44 @@ class _CartLine {
   final String? code;
   final String? variant;
   final double price;
-  /// The price this line was added at (before any cashier discount) -
-  /// null for offline lines, which have no server-side baseline yet.
+
+  /// The price this line was added at (before any cashier discount) - the
+  /// fixed base the discount % is counted from (docs, section 4).
   final double? originalPrice;
   final double discountPercent;
   final int quantity;
 
+  double get basePrice => originalPrice ?? price;
   double get lineTotal => price * quantity;
+
+  /// Identity of the row across cart refreshes (keeps the row's text fields
+  /// alive while the server answers).
+  String get key => itemId != null ? 'i$itemId' : 'p$productId';
 }
 
-/// The POS screen. Search is live (as you type) and also accepts barcode
-/// scanner input (scanner types the code + Enter): an exact match on barcode
-/// or name goes straight into the order and the search field is cleared;
-/// adding a product that's already in the order just bumps its quantity.
+/// Trims "12.50" -> "12.5", "12.00" -> "12".
+String _plain(double v, {int decimals = 2}) {
+  var s = v.toStringAsFixed(decimals);
+  if (s.contains('.')) s = s.replaceFirst(RegExp(r'\.?0+$'), '');
+  return s;
+}
+
+double? _parseNum(String v) => double.tryParse(v.replaceAll(RegExp(r'\s'), '').replaceAll(',', '.'));
+
+double _round2(double v) => (v * 100).roundToDouble() / 100;
+
+/// The POS screen.
+///
+/// Left: the search field and, right under it, the order itself - one row
+/// per product (name, barcode under it, then editable quantity / unit price
+/// / discount %, where price and % recalculate each other live as you type).
+/// Search results drop down over the list; an exact barcode/name match goes
+/// straight into the order and clears the search.
+///
+/// Right: date/time, seller, register (the shift's warehouse), the totals
+/// breakdown, and the actions (quick products, receipt discount, coupon,
+/// deferred orders, checkout).
+///
 /// Online, the order lives in the server-side cart (`/admin/pos/*`);
 /// offline, it's held in memory and checkout queues an `OutboxSale`.
 class PosScreen extends StatefulWidget {
@@ -54,6 +82,7 @@ class PosScreen extends StatefulWidget {
     required this.connectivityService,
     required this.receiptPrinterService,
     this.shiftController,
+    this.sellerName,
   });
 
   final PosRepository repository;
@@ -61,8 +90,11 @@ class PosScreen extends StatefulWidget {
   final ReceiptPrinterService receiptPrinterService;
 
   /// Refreshed after each sale so "заработано сегодня" picks up the new
-  /// commission.
+  /// commission; also the source of the register (warehouse) name.
   final ShiftController? shiftController;
+
+  /// The logged-in admin, shown as "Продавец".
+  final String? sellerName;
 
   @override
   State<PosScreen> createState() => _PosScreenState();
@@ -146,6 +178,7 @@ class _PosScreenState extends State<PosScreen> {
       });
       return;
     }
+    setState(() {}); // clear-button visibility
     _searchDebounce = Timer(const Duration(milliseconds: 300), () => _runSearch(value, fromEnter: false));
   }
 
@@ -246,15 +279,19 @@ class _PosScreenState extends State<PosScreen> {
         );
       }).toList();
     }
-    return _offlineCartItems
-        .map((item) => _CartLine(
-              productId: item['product_id'] as int,
-              name: item['name']?.toString() ?? '',
-              code: item['code']?.toString(),
-              price: (item['unit_price'] as num).toDouble(),
-              quantity: (item['quantity'] as num).toInt(),
-            ))
-        .toList();
+    return _offlineCartItems.map((item) {
+      final price = (item['unit_price'] as num).toDouble();
+      final original = (item['original_price'] as num?)?.toDouble() ?? price;
+      return _CartLine(
+        productId: item['product_id'] as int,
+        name: item['name']?.toString() ?? '',
+        code: item['code']?.toString(),
+        price: price,
+        originalPrice: original,
+        discountPercent: original > 0 ? math.max(0, (original - price) / original * 100) : 0,
+        quantity: (item['quantity'] as num).toInt(),
+      );
+    }).toList();
   }
 
   bool get _usingOfflineCart => !_isOnline || _offlineCartItems.isNotEmpty;
@@ -265,6 +302,8 @@ class _PosScreenState extends State<PosScreen> {
     }
     return (_cart?['total'] as num?)?.toDouble() ?? 0;
   }
+
+  Map<String, dynamic> _offlineItem(int productId) => _offlineCartItems.firstWhere((i) => i['product_id'] == productId);
 
   Future<void> _addProduct(PosProduct product) async {
     String? variant;
@@ -279,6 +318,7 @@ class _PosScreenState extends State<PosScreen> {
         _setError('«${product.name}»: нет вариантов в наличии');
         return;
       }
+      if (!mounted) return;
       variant = variants.length == 1 ? variants.first.type : await _pickVariant(product, variants);
       if (variant == null) {
         _focusSearch();
@@ -326,6 +366,7 @@ class _PosScreenState extends State<PosScreen> {
             'code': product.code,
             'quantity': 1,
             'unit_price': product.unitPrice,
+            'original_price': product.unitPrice,
           });
         } else {
           final item = _offlineCartItems[index];
@@ -334,58 +375,172 @@ class _PosScreenState extends State<PosScreen> {
       });
       return;
     }
-    setState(() => _busy = true);
-    try {
-      final existing = _lines.where((l) => l.productId == product.id && l.variant == variant && l.itemId != null);
-      final Map<String, dynamic> cart = existing.isNotEmpty
-          ? await _repo.updateQuantity(existing.first.itemId!, existing.first.quantity + 1)
-          : await _repo.addToCart(productId: product.id, variant: variant);
-      if (mounted) setState(() => _cart = cart);
-    } catch (e) {
-      _setError(apiErrorMessage(e, 'Не удалось добавить товар'));
-      await _refreshCart();
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    final existing = _lines.where((l) => l.productId == product.id && l.variant == variant && l.itemId != null);
+    await _mutateCart(
+      () => existing.isNotEmpty
+          ? _repo.updateQuantity(existing.first.itemId!, existing.first.quantity + 1)
+          : _repo.addToCart(productId: product.id, variant: variant),
+      'Не удалось добавить товар',
+    );
   }
 
   Future<void> _changeQuantity(_CartLine line, int quantity) async {
     if (quantity < 1) return;
-    _setError(null);
     if (line.itemId == null) {
-      setState(() {
-        final item = _offlineCartItems.firstWhere((i) => i['product_id'] == line.productId);
-        item['quantity'] = quantity;
-      });
+      setState(() => _offlineItem(line.productId)['quantity'] = quantity);
       return;
     }
+    await _mutateCart(() => _repo.updateQuantity(line.itemId!, quantity), 'Не удалось изменить количество');
+  }
+
+  /// `PUT /price-update` - the cashier typed the unit price.
+  Future<void> _changePrice(_CartLine line, double price) async {
+    if (line.itemId == null) {
+      setState(() => _offlineItem(line.productId)['unit_price'] = _round2(price));
+      return;
+    }
+    await _mutateCart(() => _repo.updatePrice(line.itemId!, price), 'Не удалось изменить цену');
+  }
+
+  /// `PUT /discount-percent-update` - the cashier typed the %; the server
+  /// counts it from original_price, same as the live preview in the row.
+  Future<void> _changePercent(_CartLine line, double percent) async {
+    if (line.itemId == null) {
+      setState(() => _offlineItem(line.productId)['unit_price'] = _round2(line.basePrice * (1 - percent / 100)));
+      return;
+    }
+    await _mutateCart(() => _repo.updateDiscountPercent(line.itemId!, percent), 'Не удалось изменить скидку');
+  }
+
+  Future<void> _removeLine(_CartLine line) async {
+    if (line.itemId == null) {
+      setState(() => _offlineCartItems.removeWhere((i) => i['product_id'] == line.productId));
+      return;
+    }
+    await _mutateCart(() => _repo.removeItem(line.itemId!), 'Не удалось удалить товар');
+  }
+
+  /// Runs a cart mutation; every `/admin/pos/*` cart call answers with the
+  /// updated cart (if one ever doesn't, the cart is simply re-read).
+  Future<void> _mutateCart(Future<Map<String, dynamic>> Function() call, String errorFallback) async {
+    _setError(null);
     setState(() => _busy = true);
     try {
-      final cart = await _repo.updateQuantity(line.itemId!, quantity);
-      if (mounted) setState(() => _cart = cart);
+      final result = await call();
+      if (result['items'] is List) {
+        if (mounted) setState(() => _cart = result);
+      } else {
+        await _refreshCart();
+      }
     } catch (e) {
-      _setError(apiErrorMessage(e, 'Не удалось изменить количество'));
+      _setError(apiErrorMessage(e, errorFallback));
       await _refreshCart();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _removeLine(_CartLine line) async {
-    _setError(null);
-    if (line.itemId == null) {
-      setState(() => _offlineCartItems.removeWhere((i) => i['product_id'] == line.productId));
-      return;
+  String? get _couponCode {
+    final code = _cart?['coupon_code']?.toString();
+    return code == null || code.isEmpty ? null : code;
+  }
+
+  /// Whole-receipt discount: flat amount or percent of the subtotal
+  /// (`PUT /update-discount`); 0 removes it.
+  Future<void> _editCartDiscount() async {
+    final cart = _cart;
+    var type = cart?['ext_discount_type'] == 'percent' ? 'percent' : 'flat';
+    final current = (cart?['ext_discount'] as num?)?.toDouble() ?? 0;
+    final controller = TextEditingController(text: current > 0 && type == 'flat' ? _plain(current) : '');
+    final result = await showDialog<(double, String)>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          void submit() {
+            final value = _parseNum(controller.text);
+            if (value == null || value < 0 || (type == 'percent' && value > 100)) return;
+            Navigator.pop(context, (value, type));
+          }
+
+          return AlertDialog(
+            title: const Text('Скидка на весь чек'),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'flat', label: Text('Сумма, тг')),
+                      ButtonSegment(value: 'percent', label: Text('Процент, %')),
+                    ],
+                    selected: {type},
+                    onSelectionChanged: (v) => setDialogState(() => type = v.first),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: InputDecoration(
+                      labelText: type == 'percent' ? 'Скидка, % от подытога' : 'Скидка, тг',
+                      helperText: '0 — убрать скидку',
+                    ),
+                    onSubmitted: (_) => submit(),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+              FilledButton(onPressed: submit, child: const Text('Применить')),
+            ],
+          );
+        },
+      ),
+    );
+    if (result != null) {
+      await _mutateCart(() => _repo.updateCartDiscount(result.$1, type: result.$2), 'Не удалось применить скидку');
     }
-    setState(() => _busy = true);
-    try {
-      final cart = await _repo.removeItem(line.itemId!);
-      if (mounted) setState(() => _cart = cart);
-    } catch (e) {
-      _setError(apiErrorMessage(e, 'Не удалось удалить товар'));
-    } finally {
-      if (mounted) setState(() => _busy = false);
+    _focusSearch();
+  }
+
+  Future<void> _applyCoupon() async {
+    final controller = TextEditingController();
+    final code = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Купон'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Код купона'),
+          onSubmitted: (v) => Navigator.pop(context, v.trim()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, controller.text.trim()), child: const Text('Применить')),
+        ],
+      ),
+    );
+    if (code != null && code.isNotEmpty) {
+      await _mutateCart(() => _repo.applyCoupon(code), 'Купон не применён');
     }
+    _focusSearch();
+  }
+
+  Future<void> _removeCoupon() async {
+    await _mutateCart(_repo.removeCoupon, 'Не удалось убрать купон');
+    _focusSearch();
+  }
+
+  Future<void> _openQuickProducts() async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => QuickProductsDialog(repository: _repo, onAdd: _addProduct),
+    );
+    _focusSearch();
   }
 
   // ------------------------------------------------------- deferred orders
@@ -422,6 +577,14 @@ class _PosScreenState extends State<PosScreen> {
   // -------------------------------------------------------------- checkout
 
   Future<void> _checkout() async {
+    // A row field edited right before the click commits on focus loss -
+    // let that land first so the order is placed with the final numbers.
+    FocusManager.instance.primaryFocus?.unfocus();
+    await Future<void>.delayed(Duration.zero);
+    while (_busy && mounted) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (!mounted) return;
     final lines = _lines;
     if (lines.isEmpty) return;
     if (_shiftBlocksSales) {
@@ -444,8 +607,8 @@ class _PosScreenState extends State<PosScreen> {
       _busy = true;
       _errorMessage = null;
     });
-    final cartSnapshot = _cart;
-    String? orderCreatedAt;
+    final cartSnapshot = _usingOfflineCart ? null : _cart;
+    Map<String, dynamic>? orderMap;
     try {
       String receiptNumber;
       if (await _refreshIsOnline() && !_usingOfflineCart) {
@@ -455,9 +618,8 @@ class _PosScreenState extends State<PosScreen> {
           changeAmount: payment.changeAmount,
           cashAmount: payment.paymentMethod == 'mixed' ? payment.cashAmount : null,
         );
-        final orderMap = result['order'] as Map<String, dynamic>?;
+        orderMap = result['order'] as Map<String, dynamic>?;
         receiptNumber = orderMap?['id']?.toString() ?? 'б/н';
-        orderCreatedAt = orderMap?['created_at'] as String?;
         await _refreshCart();
       } else {
         if (payment.paymentMethod != 'cash_on_delivery') {
@@ -477,7 +639,7 @@ class _PosScreenState extends State<PosScreen> {
             : 'Заказ №$receiptNumber оформлен',
       );
       unawaited(widget.shiftController?.refresh());
-      unawaited(_printReceipt(lines, cartSnapshot, payment, receiptNumber, total, orderCreatedAt));
+      unawaited(_printReceipt(lines, cartSnapshot, orderMap, payment, receiptNumber, total));
       _clearSearch();
     } catch (e) {
       _setError(apiErrorMessage(e, 'Не удалось оформить заказ'));
@@ -487,20 +649,22 @@ class _PosScreenState extends State<PosScreen> {
     }
   }
 
+  /// Receipt data per the shared spec (docs, section 7): the line items and
+  /// subtotal/discount breakdown come from the cart snapshot taken BEFORE
+  /// `order-place` (it deletes the cart), the totals/payment split from the
+  /// `order` the server returned. An offline sale has neither, so it falls
+  /// back to what the cashier entered in the payment dialog.
   Future<void> _printReceipt(
     List<_CartLine> lines,
     Map<String, dynamic>? cartSnapshot,
+    Map<String, dynamic>? order,
     PaymentResult payment,
     String receiptNumber,
     double total,
-    String? orderCreatedAt,
   ) async {
-    double discount = 0;
-    if (cartSnapshot != null && _offlineCartItems.isEmpty) {
-      discount = ((cartSnapshot['item_discount'] as num?)?.toDouble() ?? 0) +
-          ((cartSnapshot['ext_discount'] as num?)?.toDouble() ?? 0) +
-          ((cartSnapshot['coupon_discount'] as num?)?.toDouble() ?? 0);
-    }
+    double? num_(Map<String, dynamic>? m, String key) => (m?[key] as num?)?.toDouble();
+    final orderCreatedAt = order?['created_at'] as String?;
+    final change = num_(order, 'bring_change_amount') ?? payment.changeAmount;
     await widget.receiptPrinterService.printReceipt(
       items: [
         for (final l in lines)
@@ -512,19 +676,20 @@ class _PosScreenState extends State<PosScreen> {
             discountPercent: l.discountPercent,
           ),
       ],
-      discount: discount,
-      total: total,
-      paymentMethod: payment.paymentMethod,
-      cashAmount: payment.cashAmount,
-      cardAmount: payment.cardAmount,
-      changeAmount: payment.changeAmount > 0 ? payment.changeAmount : null,
+      cartSubtotal: num_(cartSnapshot, 'subtotal'),
+      itemDiscount: num_(cartSnapshot, 'item_discount') ?? 0,
+      extDiscount: num_(cartSnapshot, 'ext_discount') ?? 0,
+      couponDiscount: num_(cartSnapshot, 'coupon_discount') ?? 0,
+      total: num_(order, 'order_amount') ?? total,
+      paymentMethod: order?['payment_method']?.toString() ?? payment.paymentMethod,
+      cashAmount: num_(order, 'cash_amount') ?? payment.cashAmount,
+      cardAmount: num_(order, 'card_amount') ?? payment.cardAmount,
+      paidAmount: num_(order, 'paid_amount') ?? payment.paidAmount,
+      changeAmount: change > 0 ? change : null,
       receiptNumber: receiptNumber,
       // The backend sends a naive UTC datetime ("2026-12-12 11:34:06", no
-      // "Z") - DateTime.parse would read that as device-local as-is, which
-      // is wrong by the device's UTC offset. Mark it explicitly UTC, then
-      // convert to the device's own local time (not hardcoded to any one
-      // city) for what actually gets printed. An offline sale has no
-      // server order yet, so it keeps the default DateTime.now().
+      // "Z") - mark it UTC, then convert to the device's local time. An
+      // offline sale has no server order yet, so it keeps DateTime.now().
       timestamp: orderCreatedAt == null ? null : _parseServerUtc(orderCreatedAt)?.toLocal(),
     );
   }
@@ -552,387 +717,694 @@ class _PosScreenState extends State<PosScreen> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Expanded(flex: 5, child: _buildSearchPanel()),
+            Expanded(child: _buildOrderPanel()),
             const SizedBox(width: 16),
-            Expanded(flex: 4, child: _buildOrderPanel()),
+            SizedBox(width: 380, child: _buildSidePanel()),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildSearchPanel() {
+  // ---- left: search + the order list
+
+  Widget _buildOrderPanel() {
+    final lines = _lines;
+    final showResults = _searchResults.isNotEmpty || (_searchedOnce && !_searching && _searchController.text.isNotEmpty);
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): _clearSearch},
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _searchController,
+            focusNode: _searchFocusNode,
+            autofocus: true,
+            style: const TextStyle(fontSize: 18),
+            decoration: InputDecoration(
+              hintText: 'Поиск: название, артикул или штрихкод',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: _searchController.text.isEmpty
+                  ? const Icon(Icons.qr_code_scanner)
+                  : IconButton(icon: const Icon(Icons.clear), onPressed: _clearSearch),
+            ),
+            onChanged: _onSearchChanged,
+            onSubmitted: _onSearchSubmitted,
+          ),
+          SizedBox(height: 4, child: _searching ? const LinearProgressIndicator() : null),
+          if (!_isOnline)
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text('Нет связи — поиск по локальному каталогу, оплата только наличными',
+                  style: TextStyle(color: Colors.orange)),
+            ),
+          if (_errorMessage != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(_errorMessage!, style: const TextStyle(color: Colors.red, fontSize: 15)),
+            ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Card(
+                    margin: EdgeInsets.zero,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildHeaderRow(),
+                        const Divider(height: 1),
+                        Expanded(
+                          child: lines.isEmpty
+                              ? Center(
+                                  child: Text(
+                                    'Заказ пуст — отсканируйте штрихкод или найдите товар',
+                                    style: TextStyle(color: Colors.grey.shade600, fontSize: 16),
+                                  ),
+                                )
+                              : ListView.separated(
+                                  itemCount: lines.length,
+                                  separatorBuilder: (_, _) => const Divider(height: 1),
+                                  itemBuilder: (context, index) {
+                                    final line = lines[index];
+                                    return _CartLineRow(
+                                      key: ValueKey(line.key),
+                                      line: line,
+                                      enabled: !_busy,
+                                      onQuantity: (q) => _changeQuantity(line, q),
+                                      onPrice: (p) => _changePrice(line, p),
+                                      onPercent: (p) => _changePercent(line, p),
+                                      onRemove: () => _removeLine(line),
+                                      onDone: _focusSearch,
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (showResults)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    top: 0,
+                    child: _buildSearchResults(),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeaderRow() {
+    final style = TextStyle(fontSize: 13, color: Colors.grey.shade700, fontWeight: FontWeight.w600);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+      child: Row(
+        children: [
+          Expanded(child: Text('Товар', style: style)),
+          SizedBox(width: _CartLineRow.qtyWidth, child: Text('Кол-во', style: style, textAlign: TextAlign.center)),
+          const SizedBox(width: 12),
+          SizedBox(width: _CartLineRow.priceWidth, child: Text('Цена, тг', style: style)),
+          const SizedBox(width: 12),
+          SizedBox(width: _CartLineRow.percentWidth, child: Text('Скидка, %', style: style)),
+          const SizedBox(width: 12),
+          SizedBox(width: _CartLineRow.totalWidth, child: Text('Сумма', style: style, textAlign: TextAlign.right)),
+          const SizedBox(width: 48),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSearchResults() {
+    return Material(
+      elevation: 8,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 380),
+        child: _searchResults.isEmpty
+            ? Padding(
+                padding: const EdgeInsets.all(20),
+                child: Text('Ничего не найдено', style: TextStyle(color: Colors.grey.shade600, fontSize: 16)),
+              )
+            : ListView.separated(
+                shrinkWrap: true,
+                itemCount: _searchResults.length,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: (context, index) {
+                  final product = _searchResults[index];
+                  return ListTile(
+                    title: Text(product.name, style: const TextStyle(fontSize: 16)),
+                    subtitle: Text(
+                      [
+                        if (product.code.isNotEmpty) product.code,
+                        'остаток ${product.currentStock} шт.',
+                        if (product.hasVariants) 'есть варианты',
+                      ].join(' · '),
+                    ),
+                    trailing: Text(formatMoney(product.unitPrice),
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                    onTap: _busy
+                        ? null
+                        : () {
+                            _clearSearch();
+                            _addProduct(product);
+                          },
+                  );
+                },
+              ),
+      ),
+    );
+  }
+
+  // ---- right: info, totals, actions
+
+  Widget _buildSidePanel() {
+    final lines = _lines;
+    final online = _isOnline && !_usingOfflineCart;
+    final shift = widget.shiftController?.status;
+    final startedAt = shift?.startedAt?.toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+
+    Widget info(IconData icon, String label, String value, {Color? color}) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 18, color: Colors.grey.shade600),
+              const SizedBox(width: 8),
+              SizedBox(width: 82, child: Text(label, style: TextStyle(color: Colors.grey.shade700))),
+              Expanded(
+                child: Text(value, style: TextStyle(fontWeight: FontWeight.w600, color: color)),
+              ),
+            ],
+          ),
+        );
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          controller: _searchController,
-          focusNode: _searchFocusNode,
-          autofocus: true,
-          style: const TextStyle(fontSize: 18),
-          decoration: InputDecoration(
-            hintText: 'Поиск: название, артикул или штрихкод',
-            prefixIcon: const Icon(Icons.search),
-            suffixIcon: _searchController.text.isEmpty
-                ? const Icon(Icons.qr_code_scanner)
-                : IconButton(icon: const Icon(Icons.clear), onPressed: _clearSearch),
+        Card(
+          margin: EdgeInsets.zero,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _Clock(),
+                const Divider(height: 18),
+                info(Icons.person_outline, 'Продавец', widget.sellerName ?? '—'),
+                info(
+                  Icons.point_of_sale,
+                  'Касса',
+                  shift?.open == true ? (shift?.warehouseName ?? 'склад смены') : 'смена не начата',
+                  color: shift?.open == true ? null : Colors.red.shade700,
+                ),
+                if (shift?.open == true && startedAt != null)
+                  info(Icons.schedule, 'Смена с', '${two(startedAt.hour)}:${two(startedAt.minute)}'),
+                info(
+                  _isOnline ? Icons.cloud_done_outlined : Icons.cloud_off,
+                  'Связь',
+                  _isOnline ? 'онлайн' : 'офлайн — только наличные',
+                  color: _isOnline ? Colors.green.shade700 : Colors.orange.shade800,
+                ),
+              ],
+            ),
           ),
-          onChanged: _onSearchChanged,
-          onSubmitted: _onSearchSubmitted,
         ),
-        SizedBox(height: 4, child: _searching ? const LinearProgressIndicator() : null),
-        if (!_isOnline)
-          const Padding(
-            padding: EdgeInsets.only(top: 4),
-            child: Text('Нет связи — поиск по локальному каталогу, оплата только наличными',
-                style: TextStyle(color: Colors.orange)),
-          ),
-        if (_errorMessage != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(_errorMessage!, style: const TextStyle(color: Colors.red, fontSize: 15)),
-          ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 12),
         Expanded(
           child: Card(
             margin: EdgeInsets.zero,
-            child: _searchResults.isEmpty
-                ? Center(
-                    child: Text(
-                      _searchedOnce && !_searching
-                          ? 'Ничего не найдено'
-                          : 'Начните вводить название или отсканируйте штрихкод',
-                      style: TextStyle(color: Colors.grey.shade600, fontSize: 16),
-                    ),
-                  )
-                : ListView.separated(
-                    itemCount: _searchResults.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final product = _searchResults[index];
-                      return ListTile(
-                        title: Text(product.name, style: const TextStyle(fontSize: 16)),
-                        subtitle: Text(
-                          [
-                            if (product.code.isNotEmpty) product.code,
-                            'остаток ${product.currentStock} шт.',
-                            if (product.hasVariants) 'есть варианты',
-                          ].join(' · '),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: online && !_busy ? _openQuickProducts : null,
+                        icon: const Icon(Icons.bolt),
+                        label: const Text('Быстрые товары'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: online && !_busy ? _openHeldCarts : null,
+                        icon: Badge(
+                          isLabelVisible: _heldCount > 0,
+                          label: Text('$_heldCount'),
+                          child: const Icon(Icons.pause_circle_outline),
                         ),
-                        trailing: Text(formatMoney(product.unitPrice),
-                            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                        onTap: _busy
-                            ? null
-                            : () {
-                                _clearSearch();
-                                _addProduct(product);
-                              },
-                      );
-                    },
+                        label: const Text('Отложенные'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: online && lines.isNotEmpty && !_busy ? _editCartDiscount : null,
+                        icon: const Icon(Icons.percent),
+                        label: const Text('Скидка на чек'),
+                      ),
+                      if (_couponCode == null)
+                        OutlinedButton.icon(
+                          onPressed: online && lines.isNotEmpty && !_busy ? _applyCoupon : null,
+                          icon: const Icon(Icons.confirmation_number_outlined),
+                          label: const Text('Купон'),
+                        )
+                      else
+                        OutlinedButton.icon(
+                          onPressed: _busy ? null : _removeCoupon,
+                          icon: const Icon(Icons.close),
+                          label: Text('Убрать купон $_couponCode'),
+                        ),
+                    ],
                   ),
+                  const Divider(height: 24),
+                  Expanded(child: SingleChildScrollView(child: Column(children: _buildTotals(online, lines)))),
+                  if (_shiftBlocksSales)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text('Смена не начата — нажмите «Начать смену», чтобы оформлять заказы',
+                          style: TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.w600)),
+                    ),
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    onPressed: online && lines.isNotEmpty && !_busy ? _holdCart : null,
+                    style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48)),
+                    icon: const Icon(Icons.pause),
+                    label: const Text('Отложить заказ'),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton.icon(
+                    onPressed: lines.isNotEmpty && !_busy && !_shiftBlocksSales ? _checkout : null,
+                    style: FilledButton.styleFrom(minimumSize: const Size(0, 64)),
+                    icon: const Icon(Icons.shopping_cart_checkout),
+                    label: const Text('Оформить заказ', style: TextStyle(fontSize: 20)),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ],
     );
   }
 
-  Widget _buildOrderPanel() {
-    final lines = _lines;
-    final online = _isOnline && !_usingOfflineCart;
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Text('Заказ', style: Theme.of(context).textTheme.titleLarge),
-                const SizedBox(width: 8),
-                if (lines.isNotEmpty)
-                  Text('${lines.fold<int>(0, (s, l) => s + l.quantity)} шт.',
-                      style: TextStyle(color: Colors.grey.shade700)),
-                const Spacer(),
-                TextButton.icon(
-                  onPressed: online && !_busy ? _openHeldCarts : null,
-                  icon: Badge(
-                    isLabelVisible: _heldCount > 0,
-                    label: Text('$_heldCount'),
-                    child: const Icon(Icons.pause_circle_outline),
-                  ),
-                  label: const Text('Отложенные'),
-                ),
-              ],
-            ),
-            const Divider(),
-            Expanded(
-              child: lines.isEmpty
-                  ? Center(
-                      child: Text('Заказ пуст', style: TextStyle(color: Colors.grey.shade600, fontSize: 16)),
-                    )
-                  : ListView.separated(
-                      itemCount: lines.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (context, index) => _buildLine(lines[index]),
-                    ),
-            ),
-            const Divider(),
-            ..._buildTotals(online),
-            if (_shiftBlocksSales)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text('Смена не начата — нажмите «Начать смену», чтобы оформлять заказы',
-                    style: TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.w600)),
-              ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                OutlinedButton.icon(
-                  onPressed: online && lines.isNotEmpty && !_busy ? _holdCart : null,
-                  style: OutlinedButton.styleFrom(minimumSize: const Size(0, 56)),
-                  icon: const Icon(Icons.pause),
-                  label: const Text('Отложить'),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: lines.isNotEmpty && !_busy && !_shiftBlocksSales ? _checkout : null,
-                    style: FilledButton.styleFrom(minimumSize: const Size(0, 56)),
-                    icon: const Icon(Icons.shopping_cart_checkout),
-                    label: const Text('Оформить заказ', style: TextStyle(fontSize: 18)),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
+  List<Widget> _buildTotals(bool online, List<_CartLine> lines) {
+    Widget row(String label, String value, {bool big = false, Color? color}) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 3),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(label, style: TextStyle(fontSize: big ? 22 : 15, fontWeight: big ? FontWeight.w700 : null)),
+              Text(value,
+                  style: TextStyle(fontSize: big ? 28 : 15, fontWeight: big ? FontWeight.w800 : FontWeight.w600, color: color)),
+            ],
+          ),
+        );
+    Widget minus(String label, double value) => row(label, '−${formatMoney(value)}', color: Colors.red.shade700);
+
+    final widgets = <Widget>[
+      row('Позиций', '${lines.length}'),
+      row('Товаров', '${lines.fold<int>(0, (s, l) => s + l.quantity)} шт.'),
+    ];
+    final cart = _cart;
+    if (online && cart != null) {
+      double v(String key) => (cart[key] as num?)?.toDouble() ?? 0;
+      // Line-level discounts already lowered each line's price; show how
+      // much that saved against the prices the products were added at.
+      final linesDiscount =
+          lines.fold<double>(0, (s, l) => s + math.max(0, (l.basePrice - l.price) * l.quantity));
+      if (linesDiscount > 0.004) {
+        widgets.add(row('Без скидок', formatMoney(v('subtotal') + linesDiscount)));
+        widgets.add(minus('Скидка на позиции', linesDiscount));
+      }
+      widgets.add(row('Подытог', formatMoney(v('subtotal'))));
+      if (v('tax') > 0) widgets.add(row('Налог', formatMoney(v('tax'))));
+      if (v('item_discount') > 0) widgets.add(minus('Скидка на товары', v('item_discount')));
+      if (v('ext_discount') > 0) widgets.add(minus('Скидка на чек', v('ext_discount')));
+      if (v('coupon_discount') > 0) {
+        widgets.add(minus(_couponCode == null ? 'Купон' : 'Купон $_couponCode', v('coupon_discount')));
+      }
+    } else if (lines.isNotEmpty) {
+      final full = lines.fold<double>(0, (s, l) => s + l.basePrice * l.quantity);
+      final discount = full - _total;
+      if (discount > 0.004) {
+        widgets.add(row('Без скидок', formatMoney(full)));
+        widgets.add(minus('Скидка на позиции', discount));
+      }
+    }
+    widgets.add(const Divider(height: 20));
+    widgets.add(row('Итого', formatMoney(_total), big: true));
+    return widgets;
+  }
+}
+
+/// Date and time in the side panel - ticks on its own so the rest of the
+/// screen doesn't rebuild every second.
+class _Clock extends StatefulWidget {
+  const _Clock();
+
+  @override
+  State<_Clock> createState() => _ClockState();
+}
+
+class _ClockState extends State<_Clock> {
+  static const _weekdays = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
+  static const _months = [
+    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
+    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря',
+  ];
+
+  Timer? _timer;
+  DateTime _now = DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => setState(() => _now = DateTime.now()));
   }
 
-  Widget _buildLine(_CartLine line) {
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${two(_now.hour)}:${two(_now.minute)}:${two(_now.second)}',
+          style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w700, fontFeatures: [FontFeature.tabularFigures()]),
+        ),
+        Text(
+          '${_now.day} ${_months[_now.month - 1]} ${_now.year}, ${_weekdays[_now.weekday - 1]}',
+          style: TextStyle(color: Colors.grey.shade700),
+        ),
+      ],
+    );
+  }
+}
+
+/// One order row: name with the barcode under it, then editable quantity,
+/// unit price and discount %. Price and % are two views of the same
+/// discount against the line's original price, so typing one recalculates
+/// the other on the spot; the change is sent to the server on Enter or when
+/// the field loses focus (whichever of the two was typed last is the one
+/// sent - `price-update` or `discount-percent-update`).
+class _CartLineRow extends StatefulWidget {
+  const _CartLineRow({
+    super.key,
+    required this.line,
+    required this.enabled,
+    required this.onQuantity,
+    required this.onPrice,
+    required this.onPercent,
+    required this.onRemove,
+    required this.onDone,
+  });
+
+  static const double qtyWidth = 132;
+  static const double priceWidth = 110;
+  static const double percentWidth = 84;
+  static const double totalWidth = 110;
+
+  final _CartLine line;
+  final bool enabled;
+  final ValueChanged<int> onQuantity;
+  final ValueChanged<double> onPrice;
+  final ValueChanged<double> onPercent;
+  final VoidCallback onRemove;
+
+  /// Enter in a field: commit and hand the keyboard back to the search.
+  final VoidCallback onDone;
+
+  @override
+  State<_CartLineRow> createState() => _CartLineRowState();
+}
+
+class _CartLineRowState extends State<_CartLineRow> {
+  final _qty = TextEditingController();
+  final _price = TextEditingController();
+  final _percent = TextEditingController();
+  final _qtyFocus = FocusNode();
+  final _priceFocus = FocusNode();
+  final _percentFocus = FocusNode();
+
+  /// 'price' | 'percent' - which of the two the cashier typed last.
+  String? _edited;
+
+  _CartLine get _line => widget.line;
+  double get _base => _line.basePrice;
+
+  static final _numberInput = [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))];
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromLine(force: true);
+    _qtyFocus.addListener(() {
+      if (!_qtyFocus.hasFocus) _commitQuantity();
+    });
+    _priceFocus.addListener(() {
+      if (!_priceFocus.hasFocus) _commitPrice();
+    });
+    _percentFocus.addListener(() {
+      if (!_percentFocus.hasFocus) _commitPrice();
+    });
+  }
+
+  @override
+  void didUpdateWidget(_CartLineRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final a = oldWidget.line, b = widget.line;
+    if (a.quantity != b.quantity || a.price != b.price || a.discountPercent != b.discountPercent) {
+      _syncFromLine();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final c in [_qty, _price, _percent]) {
+      c.dispose();
+    }
+    for (final f in [_qtyFocus, _priceFocus, _percentFocus]) {
+      f.dispose();
+    }
+    super.dispose();
+  }
+
+  /// Puts the line's current numbers into the fields - but never under the
+  /// cashier's cursor.
+  void _syncFromLine({bool force = false}) {
+    if (force || !_qtyFocus.hasFocus) _qty.text = '${_line.quantity}';
+    final editing = _priceFocus.hasFocus || _percentFocus.hasFocus;
+    if (force || !editing) {
+      _price.text = _plain(_line.price);
+      _percent.text = _plain(_line.discountPercent);
+      _edited = null;
+    }
+  }
+
+  void _onPriceChanged(String value) {
+    _edited = 'price';
+    final price = _parseNum(value);
+    if (price != null && _base > 0) {
+      _percent.text = _plain(math.max(0, (_base - price) / _base * 100));
+    }
+    setState(() {});
+  }
+
+  void _onPercentChanged(String value) {
+    _edited = 'percent';
+    final percent = _parseNum(value);
+    if (percent != null && percent >= 0 && percent <= 100) {
+      _price.text = _plain(_round2(_base * (1 - percent / 100)));
+    }
+    setState(() {});
+  }
+
+  void _commitQuantity() {
+    if (!mounted) return;
+    final q = int.tryParse(_qty.text.trim());
+    if (q == null || q < 1) {
+      setState(() => _qty.text = '${_line.quantity}');
+      return;
+    }
+    if (q != _line.quantity) widget.onQuantity(q);
+  }
+
+  void _commitPrice() {
+    if (!mounted) return;
+    final edited = _edited;
+    if (edited == null) return;
+    _edited = null;
+    if (edited == 'price') {
+      final price = _parseNum(_price.text);
+      if (price == null || price < 0) return _revertPrice();
+      if ((price - _line.price).abs() > 0.004) widget.onPrice(_round2(price));
+    } else {
+      final percent = _parseNum(_percent.text);
+      if (percent == null || percent < 0 || percent > 100) return _revertPrice();
+      if ((percent - _line.discountPercent).abs() > 0.004) widget.onPercent(percent);
+    }
+  }
+
+  void _revertPrice() {
+    setState(() {
+      _price.text = _plain(_line.price);
+      _percent.text = _plain(_line.discountPercent);
+    });
+  }
+
+  void _submit(VoidCallback commit) {
+    commit();
+    widget.onDone();
+  }
+
+  /// Live line total while a field is being typed in.
+  double get _previewTotal {
+    final q = int.tryParse(_qty.text.trim()) ?? _line.quantity;
+    final p = _parseNum(_price.text) ?? _line.price;
+    return q * p;
+  }
+
+  InputDecoration _fieldDecoration({String? suffix}) => InputDecoration(
+        isDense: true,
+        suffixText: suffix,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+        border: const OutlineInputBorder(),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final line = _line;
+    final enabled = widget.enabled;
+    final discounted = line.basePrice - line.price > 0.004;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
       child: Row(
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(line.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
+                Text(
+                  line.variant == null ? line.name : '${line.name} (${line.variant})',
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                Row(
                   children: [
-                    if (line.variant != null)
-                      Text('${line.variant!} · ', style: TextStyle(fontSize: 13, color: Colors.grey.shade700)),
-                    if (line.itemId != null) ...[
-                      // Server-cart lines: tap the price or the discount % to
-                      // override either one - the server keeps them in sync
-                      // against the line's fixed original_price.
-                      if (line.originalPrice != null && line.originalPrice! > line.price) ...[
-                        Text(
-                          formatMoney(line.originalPrice!),
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: Colors.grey.shade500,
-                            decoration: TextDecoration.lineThrough,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      InkWell(
-                        onTap: _busy ? null : () => _editPrice(line),
-                        child: Text(
-                          '${formatMoney(line.price)} / шт.',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: Theme.of(context).colorScheme.primary,
-                            decoration: TextDecoration.underline,
-                          ),
+                    Icon(Icons.qr_code_2, size: 14, color: Colors.grey.shade600),
+                    const SizedBox(width: 4),
+                    Text(
+                      (line.code == null || line.code!.isEmpty) ? 'без штрихкода' : line.code!,
+                      style: TextStyle(fontSize: 13, color: Colors.grey.shade700),
+                    ),
+                    if (discounted) ...[
+                      const SizedBox(width: 12),
+                      Text(
+                        formatMoney(line.basePrice),
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: Colors.grey.shade500,
+                          decoration: TextDecoration.lineThrough,
                         ),
                       ),
-                      const Text(' · ', style: TextStyle(fontSize: 13, color: Colors.grey)),
-                      InkWell(
-                        onTap: _busy ? null : () => _editDiscountPercent(line),
-                        child: Text(
-                          'скидка ${line.discountPercent.toStringAsFixed(line.discountPercent % 1 == 0 ? 0 : 1)}%',
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: Theme.of(context).colorScheme.primary,
-                            decoration: TextDecoration.underline,
-                          ),
-                        ),
-                      ),
-                    ] else
-                      Text('Цена: ${formatMoney(line.price)} / шт.',
-                          style: TextStyle(fontSize: 13, color: Colors.grey.shade700)),
+                    ],
                   ],
                 ),
               ],
             ),
           ),
-          Text('Кол-во:', style: TextStyle(fontSize: 13, color: Colors.grey.shade700)),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            onPressed: _busy || line.quantity <= 1 ? null : () => _changeQuantity(line, line.quantity - 1),
-            icon: const Icon(Icons.remove_circle_outline),
+          SizedBox(
+            width: _CartLineRow.qtyWidth,
+            child: Row(
+              children: [
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Меньше',
+                  onPressed: enabled && line.quantity > 1 ? () => widget.onQuantity(line.quantity - 1) : null,
+                  icon: const Icon(Icons.remove),
+                ),
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('qty'),
+                    controller: _qty,
+                    focusNode: _qtyFocus,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: _fieldDecoration(),
+                    onChanged: (_) => setState(() {}),
+                    onSubmitted: (_) => _submit(_commitQuantity),
+                  ),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Больше',
+                  onPressed: enabled ? () => widget.onQuantity(line.quantity + 1) : null,
+                  icon: const Icon(Icons.add),
+                ),
+              ],
+            ),
           ),
-          InkWell(
-            onTap: _busy ? null : () => _editQuantity(line),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-              child: Text('${line.quantity}', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+          const SizedBox(width: 12),
+          SizedBox(
+            width: _CartLineRow.priceWidth,
+            child: TextField(
+              key: const ValueKey('price'),
+              controller: _price,
+              focusNode: _priceFocus,
+              style: const TextStyle(fontSize: 16),
+              inputFormatters: _numberInput,
+              decoration: _fieldDecoration(),
+              onChanged: _onPriceChanged,
+              onSubmitted: (_) => _submit(_commitPrice),
+            ),
+          ),
+          const SizedBox(width: 12),
+          SizedBox(
+            width: _CartLineRow.percentWidth,
+            child: TextField(
+              key: const ValueKey('percent'),
+              controller: _percent,
+              focusNode: _percentFocus,
+              style: const TextStyle(fontSize: 16),
+              inputFormatters: _numberInput,
+              decoration: _fieldDecoration(suffix: '%'),
+              onChanged: _onPercentChanged,
+              onSubmitted: (_) => _submit(_commitPrice),
+            ),
+          ),
+          const SizedBox(width: 12),
+          SizedBox(
+            width: _CartLineRow.totalWidth,
+            child: Text(
+              formatMoney(_previewTotal),
+              textAlign: TextAlign.right,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
             ),
           ),
           IconButton(
-            visualDensity: VisualDensity.compact,
-            onPressed: _busy ? null : () => _changeQuantity(line, line.quantity + 1),
-            icon: const Icon(Icons.add_circle_outline),
-          ),
-          SizedBox(
-            width: 96,
-            child: Text(formatMoney(line.lineTotal),
-                textAlign: TextAlign.right, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-          ),
-          IconButton(
             tooltip: 'Убрать',
-            onPressed: _busy ? null : () => _removeLine(line),
+            onPressed: enabled ? widget.onRemove : null,
             icon: Icon(Icons.delete_outline, color: Colors.red.shade400),
           ),
         ],
       ),
     );
-  }
-
-  Future<void> _editQuantity(_CartLine line) async {
-    final controller = TextEditingController(text: '${line.quantity}');
-    final value = await showDialog<int>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(line.name),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'Количество'),
-          onSubmitted: (v) => Navigator.pop(context, int.tryParse(v)),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(context, int.tryParse(controller.text)), child: const Text('OK')),
-        ],
-      ),
-    );
-    if (value != null && value >= 1 && value != line.quantity) await _changeQuantity(line, value);
-    _focusSearch();
-  }
-
-  Future<void> _editPrice(_CartLine line) async {
-    final itemId = line.itemId;
-    if (itemId == null) return;
-    String fmt(double v) => v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(2);
-    double? parse(String v) => double.tryParse(v.replaceAll(RegExp(r'\s'), '').replaceAll(',', '.'));
-    final controller = TextEditingController(text: fmt(line.price));
-    final price = await showDialog<double>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(line.name),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'Цена за единицу'),
-          onSubmitted: (v) => Navigator.pop(context, parse(v)),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(context, parse(controller.text)), child: const Text('OK')),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (price != null && price >= 0 && price != line.price) {
-      _setError(null);
-      setState(() => _busy = true);
-      try {
-        final cart = await _repo.updatePrice(itemId, price);
-        if (mounted) setState(() => _cart = cart);
-      } catch (e) {
-        _setError(apiErrorMessage(e, 'Не удалось изменить цену'));
-        await _refreshCart();
-      } finally {
-        if (mounted) setState(() => _busy = false);
-      }
-    }
-    _focusSearch();
-  }
-
-  Future<void> _editDiscountPercent(_CartLine line) async {
-    final itemId = line.itemId;
-    if (itemId == null) return;
-    final controller = TextEditingController(
-      text: line.discountPercent % 1 == 0 ? line.discountPercent.toStringAsFixed(0) : line.discountPercent.toStringAsFixed(1),
-    );
-    final percent = await showDialog<double>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(line.name),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'Скидка, % от исходной цены'),
-          onSubmitted: (v) => Navigator.pop(context, double.tryParse(v)),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(context, double.tryParse(controller.text)), child: const Text('OK')),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (percent != null && percent >= 0 && percent <= 100 && percent != line.discountPercent) {
-      _setError(null);
-      setState(() => _busy = true);
-      try {
-        final cart = await _repo.updateDiscountPercent(itemId, percent);
-        if (mounted) setState(() => _cart = cart);
-      } catch (e) {
-        _setError(apiErrorMessage(e, 'Не удалось изменить скидку'));
-        await _refreshCart();
-      } finally {
-        if (mounted) setState(() => _busy = false);
-      }
-    }
-    _focusSearch();
-  }
-
-  List<Widget> _buildTotals(bool online) {
-    Widget row(String label, double value, {bool big = false}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 2),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(label, style: TextStyle(fontSize: big ? 22 : 15, fontWeight: big ? FontWeight.w700 : null)),
-              Text(formatMoney(value), style: TextStyle(fontSize: big ? 26 : 15, fontWeight: FontWeight.w700)),
-            ],
-          ),
-        );
-    final cart = _cart;
-    final widgets = <Widget>[];
-    if (online && cart != null) {
-      final subtotal = (cart['subtotal'] as num?)?.toDouble() ?? 0;
-      final tax = (cart['tax'] as num?)?.toDouble() ?? 0;
-      final discount = ((cart['item_discount'] as num?)?.toDouble() ?? 0) +
-          ((cart['ext_discount'] as num?)?.toDouble() ?? 0) +
-          ((cart['coupon_discount'] as num?)?.toDouble() ?? 0);
-      if (tax > 0 || discount > 0) widgets.add(row('Подытог', subtotal));
-      if (tax > 0) widgets.add(row('Налог', tax));
-      if (discount > 0) widgets.add(row('Скидка', -discount));
-    }
-    widgets.add(row('Итого', _total, big: true));
-    return widgets;
   }
 }
 
