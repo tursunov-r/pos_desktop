@@ -445,6 +445,7 @@ class _PosScreenState extends State<PosScreen> {
       _errorMessage = null;
     });
     final cartSnapshot = _cart;
+    String? orderCreatedAt;
     try {
       String receiptNumber;
       if (await _refreshIsOnline() && !_usingOfflineCart) {
@@ -454,7 +455,9 @@ class _PosScreenState extends State<PosScreen> {
           changeAmount: payment.changeAmount,
           cashAmount: payment.paymentMethod == 'mixed' ? payment.cashAmount : null,
         );
-        receiptNumber = (result['order'] as Map<String, dynamic>?)?['id']?.toString() ?? 'б/н';
+        final orderMap = result['order'] as Map<String, dynamic>?;
+        receiptNumber = orderMap?['id']?.toString() ?? 'б/н';
+        orderCreatedAt = orderMap?['created_at'] as String?;
         await _refreshCart();
       } else {
         if (payment.paymentMethod != 'cash_on_delivery') {
@@ -474,7 +477,7 @@ class _PosScreenState extends State<PosScreen> {
             : 'Заказ №$receiptNumber оформлен',
       );
       unawaited(widget.shiftController?.refresh());
-      unawaited(_printReceipt(lines, cartSnapshot, payment, receiptNumber, total));
+      unawaited(_printReceipt(lines, cartSnapshot, payment, receiptNumber, total, orderCreatedAt));
       _clearSearch();
     } catch (e) {
       _setError(apiErrorMessage(e, 'Не удалось оформить заказ'));
@@ -490,6 +493,7 @@ class _PosScreenState extends State<PosScreen> {
     PaymentResult payment,
     String receiptNumber,
     double total,
+    String? orderCreatedAt,
   ) async {
     double discount = 0;
     if (cartSnapshot != null && _offlineCartItems.isEmpty) {
@@ -500,7 +504,13 @@ class _PosScreenState extends State<PosScreen> {
     await widget.receiptPrinterService.printReceipt(
       items: [
         for (final l in lines)
-          ReceiptLine(name: l.variant == null ? l.name : '${l.name} (${l.variant})', quantity: l.quantity, unitPrice: l.price),
+          ReceiptLine(
+            name: l.variant == null ? l.name : '${l.name} (${l.variant})',
+            quantity: l.quantity,
+            unitPrice: l.price,
+            originalPrice: l.originalPrice,
+            discountPercent: l.discountPercent,
+          ),
       ],
       discount: discount,
       total: total,
@@ -509,7 +519,22 @@ class _PosScreenState extends State<PosScreen> {
       cardAmount: payment.cardAmount,
       changeAmount: payment.changeAmount > 0 ? payment.changeAmount : null,
       receiptNumber: receiptNumber,
+      // The backend sends a naive UTC datetime ("2026-12-12 11:34:06", no
+      // "Z") - DateTime.parse would read that as device-local as-is, which
+      // is wrong by the device's UTC offset. Mark it explicitly UTC, then
+      // convert to the device's own local time (not hardcoded to any one
+      // city) for what actually gets printed. An offline sale has no
+      // server order yet, so it keeps the default DateTime.now().
+      timestamp: orderCreatedAt == null ? null : _parseServerUtc(orderCreatedAt)?.toLocal(),
     );
+  }
+
+  DateTime? _parseServerUtc(String raw) {
+    final normalized = raw.replaceFirst(' ', 'T');
+    final isoUtc = normalized.endsWith('Z') || RegExp(r'[+-]\d\d:\d\d$').hasMatch(normalized)
+        ? normalized
+        : '${normalized}Z';
+    return DateTime.tryParse(isoUtc);
   }
 
   void _showSnack(String message) {

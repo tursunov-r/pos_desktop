@@ -30,11 +30,19 @@ List<String> buildReceiptLines(ReceiptData data, {required int charsPerLine}) {
 
   for (final item in data.items) {
     lines.add(item.name);
-    lines.add('  ${item.quantity} x ${item.unitPrice.toStringAsFixed(2)} = ${item.lineTotal.toStringAsFixed(2)}');
+    if (item.hasItemDiscount) {
+      final percent = (item.discountPercent ?? 0).toStringAsFixed((item.discountPercent ?? 0) % 1 == 0 ? 0 : 1);
+      lines.add(
+        '  ${item.quantity} x ${item.unitPrice.toStringAsFixed(2)} '
+        '(было ${item.originalPrice!.toStringAsFixed(2)}, -$percent%) = ${item.lineTotal.toStringAsFixed(2)}',
+      );
+    } else {
+      lines.add('  ${item.quantity} x ${item.unitPrice.toStringAsFixed(2)} = ${item.lineTotal.toStringAsFixed(2)}');
+    }
   }
   lines.add(divider);
 
-  lines.add('Сумма:                ${data.subtotal.toStringAsFixed(2)}');
+  lines.add('Подытог:              ${data.subtotal.toStringAsFixed(2)}');
   if (data.discount > 0) {
     lines.add('Скидка:               ${data.discount.toStringAsFixed(2)}');
   }

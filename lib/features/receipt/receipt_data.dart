@@ -4,11 +4,19 @@ class ReceiptLine {
     required this.name,
     required this.quantity,
     required this.unitPrice,
+    this.originalPrice,
+    this.discountPercent,
   });
 
   final String name;
   final int quantity;
   final double unitPrice;
+  /// The price this line was added at, before any per-item discount -
+  /// null (or equal to unitPrice) means no per-item discount was applied.
+  final double? originalPrice;
+  final double? discountPercent;
+
+  bool get hasItemDiscount => originalPrice != null && originalPrice! > unitPrice;
 
   double get lineTotal => unitPrice * quantity;
 }
