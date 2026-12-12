@@ -114,12 +114,36 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
       if (!mounted) return;
       final isShortage = result['is_shortage'] == true;
       final difference = (result['difference'] as num?) ?? 0;
-      final message = isShortage
+      final verdict = isShortage
           ? 'Недостача: ${_money(result['shortage_amount'])}'
           : difference > 0
               ? 'Излишек: ${_money(difference)}'
               : 'Остаток совпал, расхождений нет';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      // Same "было / стало" the web shows for recounts and withdrawals.
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Пересчёт сохранён'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Было: ${_money(result['previous_balance'])}', style: const TextStyle(fontSize: 16)),
+              Text('Стало: ${_money(result['new_balance'])}', style: const TextStyle(fontSize: 16)),
+              const SizedBox(height: 8),
+              Text(
+                verdict,
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: isShortage ? Colors.red.shade700 : null,
+                ),
+              ),
+            ],
+          ),
+          actions: [FilledButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = apiErrorMessage(e, 'Не удалось выполнить пересчёт'));
@@ -277,7 +301,9 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
           // Cost of goods and net profit are deliberately not shown on the
           // cashier terminal - management-only figures.
           stat('Зарплата выплачена', report['wages_paid']),
-          stat('Прочие списания', report['other_withdrawals']),
+          // Approved withdrawals only (pending requests aren't counted); per
+          // the backend rule this is not an expense and isn't part of profit.
+          stat('Инкассация (одобрено)', report['other_withdrawals']),
           stat('Заказов', report['order_count'], money: false),
         ],
       ),
