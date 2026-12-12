@@ -141,6 +141,17 @@ class PosRepository {
     return response.data!;
   }
 
+  /// The other side of the same per-unit discount as [updatePrice]: a
+  /// percent off the line's original_price instead of a flat price.
+  /// `PUT /admin/pos/discount-percent-update`.
+  Future<Map<String, dynamic>> updateDiscountPercent(int itemId, double percent) async {
+    final response = await _apiClient.put<Map<String, dynamic>>(
+      '/admin/pos/discount-percent-update/$itemId',
+      data: {'percent': percent},
+    );
+    return response.data!;
+  }
+
   Future<Map<String, dynamic>> removeItem(int itemId) async {
     final response = await _apiClient.delete<Map<String, dynamic>>('/admin/pos/cart-remove/$itemId');
     return response.data!;

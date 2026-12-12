@@ -233,6 +233,35 @@ total = max(subtotal + tax - ext_discount - coupon_discount, 0)
 Значит правка цены/количества одной позиции **не требует** правки итогов — они
 выводятся заново на каждый `GET`/мутацию.
 
+### Построчная цена/скидка — исходная цена + % (поверх `PUT /price-update`)
+
+`PosCartItem.original_price` — цена, зафиксированная в момент добавления позиции
+в корзину (уже с учётом скидки самого товара, до любой правки кассиром). Не
+меняется, пока позиция лежит в корзине — это фиксированный знаменатель для
+процента скидки.
+
+`_build_cart_item_dict` отдаёт дополнительно:
+- `original_price` — зафиксированная цена при добавлении;
+- `discount_percent` = `round(max(0, (original_price - price) / original_price * 100), 2)`
+  — вычисляется на лету из `original_price`/`price`, отдельно не хранится.
+
+Два способа редактирования одной и той же скидки, оба пишут в `price`:
+- `PUT /price-update/{item_id}` (уже было) — кассир вводит цену напрямую;
+  `discount_percent` в ответе просто пересчитывается.
+- **`PUT /discount-percent-update/{item_id}`** (новое) — кассир вводит %;
+  `PosService.update_item_discount_percent(seller_id, item_id, percent, owner_type)`
+  считает `new_price = round(original_price * (1 - percent/100), 2)` и пишет его
+  в `price`. `percent` обязан быть `0..100`, иначе `ValidationError`.
+
+Важно: процент всегда считается от `original_price`, а НЕ от текущего `price` —
+иначе повторные правки накапливались бы (скидка 10%, потом ещё 10% дала бы не
+19%, а неверные 20% от уже уменьшенной цены). Повторный ввод одного и того же %
+или возврат к 0% всегда даёт тот же результат, независимо от истории правок.
+
+Веб (`AdminPos.vue`) показывает: зачёркнутую `original_price` (только если она
+больше текущей), редактируемое поле цены, редактируемое поле `%`, сумму строки.
+`admin_mobile`/`pos_desktop` показывают то же через диалоги по тапу на цену/%.
+
 ### Эндпоинты корзины (всё из `_make_router`)
 
 | Метод | Путь | Делает |
@@ -245,6 +274,7 @@ total = max(subtotal + tax - ext_discount - coupon_discount, 0)
 | POST | `/add-to-cart` | добавить товар (проверка остатка варианта) |
 | PUT | `/quantity-update/{item_id}` | изменить количество (с проверкой остатка) |
 | **PUT** | **`/price-update/{item_id}`** | **изменить цену за единицу — по сути построчная скидка** |
+| **PUT** | **`/discount-percent-update/{item_id}`** | **та же скидка, но в %  от `original_price`** |
 | DELETE | `/cart-remove/{item_id}` | убрать позицию |
 | PUT | `/update-discount` | скидка на всю корзину (`flat`/`percent`) |
 | POST/DELETE | `/coupon-discount` | применить/снять купон |

@@ -20,6 +20,8 @@ class _CartLine {
     this.code,
     this.variant,
     required this.price,
+    this.originalPrice,
+    this.discountPercent = 0,
     required this.quantity,
   });
 
@@ -30,6 +32,10 @@ class _CartLine {
   final String? code;
   final String? variant;
   final double price;
+  /// The price this line was added at (before any cashier discount) -
+  /// null for offline lines, which have no server-side baseline yet.
+  final double? originalPrice;
+  final double discountPercent;
   final int quantity;
 
   double get lineTotal => price * quantity;
@@ -234,6 +240,8 @@ class _PosScreenState extends State<PosScreen> {
           code: item['product_code']?.toString(),
           variant: (item['variant']?.toString().isEmpty ?? true) ? null : item['variant'].toString(),
           price: (item['price'] as num?)?.toDouble() ?? 0,
+          originalPrice: (item['original_price'] as num?)?.toDouble(),
+          discountPercent: (item['discount_percent'] as num?)?.toDouble() ?? 0,
           quantity: (item['quantity'] as num?)?.toInt() ?? 1,
         );
       }).toList();
@@ -688,24 +696,50 @@ class _PosScreenState extends State<PosScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(line.name, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                Row(
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     if (line.variant != null)
                       Text('${line.variant!} · ', style: TextStyle(fontSize: 13, color: Colors.grey.shade700)),
-                    if (line.itemId != null)
-                      // Server-cart lines: tap the price to override it (discount).
+                    if (line.itemId != null) ...[
+                      // Server-cart lines: tap the price or the discount % to
+                      // override either one - the server keeps them in sync
+                      // against the line's fixed original_price.
+                      if (line.originalPrice != null && line.originalPrice! > line.price) ...[
+                        Text(
+                          formatMoney(line.originalPrice!),
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: Colors.grey.shade500,
+                            decoration: TextDecoration.lineThrough,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
                       InkWell(
                         onTap: _busy ? null : () => _editPrice(line),
                         child: Text(
-                          'Цена: ${formatMoney(line.price)} / шт.',
+                          '${formatMoney(line.price)} / шт.',
                           style: TextStyle(
                             fontSize: 13,
                             color: Theme.of(context).colorScheme.primary,
                             decoration: TextDecoration.underline,
                           ),
                         ),
-                      )
-                    else
+                      ),
+                      const Text(' · ', style: TextStyle(fontSize: 13, color: Colors.grey)),
+                      InkWell(
+                        onTap: _busy ? null : () => _editDiscountPercent(line),
+                        child: Text(
+                          'скидка ${line.discountPercent.toStringAsFixed(line.discountPercent % 1 == 0 ? 0 : 1)}%',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: Theme.of(context).colorScheme.primary,
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ),
+                    ] else
                       Text('Цена: ${formatMoney(line.price)} / шт.',
                           style: TextStyle(fontSize: 13, color: Colors.grey.shade700)),
                   ],
@@ -801,6 +835,46 @@ class _PosScreenState extends State<PosScreen> {
         if (mounted) setState(() => _cart = cart);
       } catch (e) {
         _setError(apiErrorMessage(e, 'Не удалось изменить цену'));
+        await _refreshCart();
+      } finally {
+        if (mounted) setState(() => _busy = false);
+      }
+    }
+    _focusSearch();
+  }
+
+  Future<void> _editDiscountPercent(_CartLine line) async {
+    final itemId = line.itemId;
+    if (itemId == null) return;
+    final controller = TextEditingController(
+      text: line.discountPercent % 1 == 0 ? line.discountPercent.toStringAsFixed(0) : line.discountPercent.toStringAsFixed(1),
+    );
+    final percent = await showDialog<double>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(line.name),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'Скидка, % от исходной цены'),
+          onSubmitted: (v) => Navigator.pop(context, double.tryParse(v)),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, double.tryParse(controller.text)), child: const Text('OK')),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (percent != null && percent >= 0 && percent <= 100 && percent != line.discountPercent) {
+      _setError(null);
+      setState(() => _busy = true);
+      try {
+        final cart = await _repo.updateDiscountPercent(itemId, percent);
+        if (mounted) setState(() => _cart = cart);
+      } catch (e) {
+        _setError(apiErrorMessage(e, 'Не удалось изменить скидку'));
         await _refreshCart();
       } finally {
         if (mounted) setState(() => _busy = false);
