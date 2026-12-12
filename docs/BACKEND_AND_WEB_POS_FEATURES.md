@@ -55,11 +55,17 @@ class AdminScope:
 ```python
 CashRegister: id, owner_type, owner_id, balance
 CashRegisterTransaction:
-    id, register_id, type,              # "sale"|"refund"|"recount"|"withdrawal"
+    id, register_id, type,              # "sale"|"refund"|"recount"|"withdrawal"|"payout"
+    payment_method,                      # "cash"|"card" - только "cash" двигает balance
     amount, balance_after, status,       # "pending"|"completed"|"approved"|"rejected"
     reason, reference_type, reference_id,
     created_by_admin_id, decided_by_admin_id, decided_at
 ```
+
+`payment_method` есть у КАЖДОЙ транзакции (не только продаж) — у recount/
+withdrawal/payout всегда `"cash"` (касса физически хранит только нал), у
+продажи может быть `"card"` (см. `record_card_sale` ниже) — информационная
+строка, не меняющая `balance`.
 
 Сервис — `app/backend/app/services/cash_register_service.py`:
 
@@ -91,12 +97,22 @@ CashRegisterTransaction:
   что уже показывает `recount`, только для инкассации — чтобы было видно, сколько
   физически осталось в кассе сразу после выдачи наличных. Веб (`WithdrawalQueue.vue`)
   показывает `"Касса #X: было Y, стало Z"` после одобрения.
-- `confirm_payout(payout_id, admin_id)` — супер-админ подтверждает выплату ЗП
-  кассиру наличными из кассы ЕГО активного склада (создаёт кассовую транзакцию
-  списания + помечает `AdminPayout.is_paid=True`).
+- **`record_payout(warehouse_id, amount, payout_id, admin_id)`** — заменил
+  `confirm_payout`. Больше НЕТ отдельного подтверждения супер-админом: касса
+  списывается на сумму ЗП+комиссии СРАЗУ в момент закрытия смены (вызывается
+  из `admin_payout_service.finish_work`, см. раздел 3), как будто это
+  обычная продажа/возврат наличными. Может уйти в минус (`min_balance=-inf`,
+  как у `record_refund`) — закрытие смены не должно падать из-за нехватки
+  денег в кассе.
+- `record_card_sale(owner_type, owner_id, amount, order_id, created_by_admin_id)`
+  — логирует картой оплаченную часть продажи В ТОЙ ЖЕ истории операций кассы,
+  что и наличные продажи (`type="sale"`, `payment_method="card"`), но баланс
+  НЕ трогает (`balance_after` = текущий баланс без изменений) — картой платят
+  мимо физической кассы, это чисто для видимости ("этот заказ был оплачен
+  картой/наличными") в истории операций.
 - `list_all_warehouse_registers()` — список касс по всем складам (для супер-админа),
   создаёт кассу "на лету" если её ещё не было (нулевой баланс).
-- `list_transactions` / `list_pending_withdrawals` / `list_pending_payouts` — у
+- `list_transactions` / `list_pending_withdrawals` / `list_recent_payouts` — у
   каждой транзакции/выплаты резолвится `created_by_admin_name`/`admin_name` (ФИО,
   а не "Админ #N").
 
@@ -131,6 +147,11 @@ net_profit = round(pos_summary["revenue"] - cost_of_goods - wages_paid, 2)
 заявки не считаются), просто это отдельная информационная строка, в
 прибыль не входит. `wages_paid` (сумма `type="payout"` транзакций — реально
 выданная ЗП) наоборот ВЫЧИТАЕТСЯ из прибыли — это настоящий расход.
+
+`wages_paid` всегда актуален, потому что `type="payout"` транзакция теперь
+создаётся СРАЗУ при закрытии смены (`finish_work` → `record_payout`, раздел 3),
+а не когда-нибудь потом при подтверждении супер-админом — отчёт не нужно
+"ждать", он уже видит выплату в тот же момент, когда кассир закрыл смену.
 
 ---
 
@@ -228,8 +249,20 @@ def project_wage(shift, now: datetime) -> float:
   (**не всей суммой за день** — именно разницей с последней выплаты, так что
   "Завершить работу" можно жать повторно за день без двойной оплаты).
 
-`AdminPayout` копится как `is_paid=False`, пока супер-админ не подтвердит через
-`cash_register_service.confirm_payout` → `POST /payouts/{id}/confirm-payout`.
+`AdminPayout` создаётся сразу `is_paid=True` — **нет** отдельного шага
+подтверждения супер-админом. Как только `total_amount > 0`, `finish_work` сам
+же вызывает `cash_register_service.record_payout(warehouse_id, total_amount,
+payout.id, admin_id)`, списывая кассу склада ИМЕННО ЗАКРЫВШЕЙСЯ смены (берёт
+`warehouse_id` из только что закрытой смены, а не через `get_admin_scope` —
+тот резолвит "активный склад" по ОТКРЫТОЙ смене, которой уже нет). Кассир
+как бы сам забирает свою ЗП+комиссию из кассы в момент закрытия смены —
+супер-админу остаётся только посмотреть историю (`GET /payouts/recent`),
+нечего одобрять. Это и даёт "финансовый отчёт всегда актуален": `wages_paid`
+в отчёте (раздел 2) правильный СРАЗУ после закрытия смены, не когда-нибудь
+потом, когда супер-админ зайдёт и нажмёт подтвердить.
+
+`record_payout` может увести кассу в минус (как `record_refund`) — закрытие
+смены не должно падать из-за нехватки наличных в кассе.
 
 ### Роуты — `app/backend/app/routes/admin_shift.py` (`/api/v1/admin/shifts`)
 
@@ -239,18 +272,19 @@ def project_wage(shift, now: datetime) -> float:
 | POST | `/end` | любой админ | то же + `ended_at`, финально начисленная `accrued_wage` |
 | GET | `/status` | любой админ | `{open, shift, elapsed_seconds, today_wage}` + расплющенная комиссия (`today_sales`, `applicable_percent`, `commission_amount`) |
 | GET | `/payout-preview` | любой админ | `{wage_amount, commission_amount, total_amount, today_sales, applicable_percent}` |
-| POST | `/finish-work` | любой админ | то же, что preview, но реально закрывает смену и создаёт `AdminPayout` |
-| GET | `/payouts/pending` | супер-админ | список неоплаченных `AdminPayout` с `admin_name` |
-| POST | `/payouts/{id}/confirm-payout` | супер-админ | подтверждает выдачу наличных, списывает кассу активного склада ПОЛУЧАТЕЛЯ |
+| POST | `/finish-work` | любой админ | то же, что preview, но реально закрывает смену, создаёт `AdminPayout` (`is_paid=True`) И сразу списывает кассу (`record_payout`) |
+| GET | `/payouts/recent` | супер-админ | история ПОСЛЕДНИХ `AdminPayout` (до 200) с `admin_name` — только просмотр, нечего подтверждать |
 
 ### Веб UI
 
 - `app/frontend/src/views/admin/shifts/MyShift.vue` — тонкий pass-through:
   рисует `today_wage` / `commission_amount` / `today_sales` / `applicable_percent`
   из `/status` и `/payout-preview` / `/finish-work`, без собственной математики.
-- `app/frontend/src/views/admin/shifts/PayoutsQueue.vue` — очередь выплат для
-  супер-админа, кнопка "Выдал наличку" → `confirm-payout`; колонка "Админ"
-  показывает `payout.admin_name || "Админ #${id}"`.
+- `app/frontend/src/views/admin/shifts/PayoutsQueue.vue` — **чисто информационная**
+  история выплат для
+  супер-админа — читает `GET /payouts/recent`, никаких кнопок/действий (кнопка
+  "Выдал наличку" и вызов `confirm-payout` убраны вместе с самим эндпоинтом);
+  колонка "Админ" показывает `payout.admin_name || "Админ #${id}"`.
 
 ---
 
@@ -380,6 +414,18 @@ f"pos-offline-{client_action_id}"` на случай краша между за�
 - Общая скидка на корзину, купон, способ оплаты (cash/card/mixed с полем
   "наличными получено" → авторасчёт сдачи/доли карты).
 
+### Цветные бейджи способа оплаты (конвенция, веб)
+
+Везде, где показывается способ оплаты (список заказов `OrderList.vue`, деталь
+заказа `OrderDetail.vue`, история операций кассы `CashRegisterDetail.vue`) —
+цветной бейдж вместо простого текста, чтобы отличать нал/карту "не вчитываясь":
+зелёный (`success`) = наличные/`cash_on_delivery`, синий (`primary`) = карта/
+`card_terminal`, остальные способы — нейтральный/другой цвет. В
+`orderStatus.js`: `PAYMENT_METHOD_COLORS`/`paymentMethodColor`/
+`paymentMethodBadgeClass` (тот же паттерн, что уже был у статуса заказа/оплаты).
+Для кассы (`cash`/`card`, двузначный набор) — отдельный, более короткий
+маппинг прямо в `CashRegisterDetail.vue` (не делить код ради двух строк).
+
 ---
 
 ## 5. Заказы (веб-заказы, не только POS) — складская привязка в отчётах
@@ -446,9 +492,15 @@ price edit") — описано здесь как пример того, как 
     смены — соответствует бэкенд-инварианту "каждая продажа обязана быть
     привязана к складу активной смены" из раздела 1.
 
-Не портировано (пока не нужно для pos_desktop): очередь выплат супер-админа
-(`/payouts/pending`, `/payouts/{id}/confirm-payout`) — это экран супер-админа,
-в вебе (`PayoutsQueue.vue`), не кассира.
+Не портировано (пока не нужно для pos_desktop): история выплат супер-админа
+(`GET /payouts/recent`) — это экран супер-админа, в вебе (`PayoutsQueue.vue`,
+только просмотр), не кассира. Старый `/payouts/{id}/confirm-payout`
+эндпоинт УДАЛЁН — кассир сам "забирает" ЗП+комиссию из кассы при закрытии
+смены (`finish_work`, см. раздел 3), подтверждать больше нечего. Для
+pos_desktop ничего не меняется: `_issuePayout()`/`finishWork()` в
+`shift_bar.dart` как звали `POST /finish-work`, так и зовут — просто теперь
+тот же вызов СРАЗУ списывает кассу склада, вместо того чтобы ждать, пока
+супер-админ отдельно подтвердит на вебе.
 
 Правило "ставка только за первую смену в день" (см. раздел 3) ничего в
 pos_desktop не меняет — `shift_repository.dart`/`shift_bar.dart` читают те же
