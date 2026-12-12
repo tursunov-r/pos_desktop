@@ -106,4 +106,43 @@ void main() {
     final mismatching = await repository.login('admin@example.com', 'wrong-password');
     expect(mismatching.success, false);
   });
+
+  test('PIN login works offline after one online PIN login of that admin, and only with the right PIN', () async {
+    final storage = FakeSecureStorage();
+    final credentialStore = CredentialStore(secureStorage: storage, iterations: 1, memoryPowerOf2: 8);
+    final online = AuthRepository(
+      dio: _dioWith(FakeHttpClientAdapter(
+        failWithConnectionError: false,
+        responseBody: {
+          'access_token': 'at',
+          'refresh_token': 'rt-7',
+          'admin': {'id': 7, 'name': 'Анна', 'permissions': ['pos'], 'warehouse_ids': [3]},
+        },
+      )),
+      credentialStore: credentialStore,
+    );
+    expect((await online.pinLogin(7, '1234')).success, isTrue);
+
+    final offline = AuthRepository(
+      dio: _dioWith(FakeHttpClientAdapter(failWithConnectionError: true)),
+      credentialStore: credentialStore,
+    );
+    final wrong = await offline.pinLogin(7, '9999');
+    expect(wrong.success, isFalse);
+    expect(wrong.offline, isTrue);
+
+    final ok = await offline.pinLogin(7, '1234');
+    expect(ok.success, isTrue);
+    expect(ok.offline, isTrue);
+    expect(ok.adminId, 7);
+    expect(ok.name, 'Анна');
+    expect(ok.permissions, ['pos']);
+    expect(ok.warehouseIds, [3]);
+    // Their own session is active again - the API client refreshes with it.
+    expect(await credentialStore.cachedRefreshToken(), 'rt-7');
+
+    final stranger = await offline.pinLogin(8, '1234');
+    expect(stranger.success, isFalse);
+    expect(stranger.error, contains('первого входа'));
+  });
 }

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
@@ -96,20 +97,19 @@ void main() {
   late ConnectivityService connectivityService;
   late CatalogSyncService catalogSyncService;
   late SyncEngine syncEngine;
+  late CredentialStore credentialStore;
 
   setUp(() {
     db = AppDatabase(NativeDatabase.memory());
     adapter = FakeHttpClientAdapter();
     final dio = Dio(BaseOptions(baseUrl: 'https://example.test/api/v1'));
     dio.httpClientAdapter = adapter;
-    apiClient = ApiClient(
-      dio: dio,
-      credentialStore: CredentialStore(
-        secureStorage: FakeSecureStorage(),
-        iterations: 1,
-        memoryPowerOf2: 8,
-      ),
+    credentialStore = CredentialStore(
+      secureStorage: FakeSecureStorage(),
+      iterations: 1,
+      memoryPowerOf2: 8,
     );
+    apiClient = ApiClient(dio: dio, credentialStore: credentialStore);
     connectivitySource = FakeConnectivitySource();
     connectivityService = ConnectivityService(connectivitySource: connectivitySource);
     catalogSyncService = CatalogSyncService(apiClient: apiClient, db: db);
@@ -149,8 +149,8 @@ void main() {
   }
 
   test(
-      'start() drains OutboxSale rows on reconnect: marks syncedAt/orderId and derives '
-      'needsAttention from resulting_stock', () async {
+      'start() drains OutboxSale rows on reconnect: accepted sales leave the local cache, '
+      'a stock-negative one is kept (synced) for the needs-attention banner', () async {
     await insertOutboxSale('action-1');
     await insertOutboxSale('action-2');
 
@@ -174,12 +174,10 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
     final rows = await db.select(db.outboxSale).get();
-    final row1 = rows.firstWhere((r) => r.clientActionId == 'action-1');
-    expect(row1.syncedAt, isNotNull);
-    expect(row1.orderId, 101);
-    expect(row1.needsAttention, isFalse);
+    expect(rows.where((r) => r.clientActionId == 'action-1'), isEmpty);
 
     final row2 = rows.firstWhere((r) => r.clientActionId == 'action-2');
     expect(row2.syncedAt, isNotNull);
@@ -215,6 +213,7 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
     final rows = await db.select(db.outboxSale).get();
     expect(rows.every((r) => r.syncedAt == null), isTrue);
@@ -230,6 +229,7 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
     final row = (await db.select(db.outboxSale).get()).single;
     expect(row.syncedAt, isNull);
@@ -268,6 +268,7 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
     final rows = await db.select(db.outboxRevisionItem).get();
     expect(rows.every((r) => r.syncedAt != null), isTrue);
@@ -311,6 +312,7 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
     final rows = await db.select(db.outboxRevisionItem).get();
     final rowA = rows.firstWhere((r) => r.clientActionId == 'rev-a');
@@ -321,7 +323,7 @@ void main() {
 
   test(
       'start() does not let a catalog-refresh failure escape as an unhandled exception, and '
-      'keeps the outbox row that already synced marked as synced', () async {
+      'still drops the outbox row that already synced', () async {
     await insertOutboxSale('action-1');
     adapter.responses['/admin/pos/sync-offline-sales'] = [
       {
@@ -339,10 +341,9 @@ void main() {
     await syncEngine.start();
     connectivitySource.goOnline();
     await Future<void>.delayed(const Duration(milliseconds: 50));
+    await syncEngine.syncNow(); // wait for the drain itself, not a fixed delay
 
-    final row = (await db.select(db.outboxSale).get()).single;
-    expect(row.syncedAt, isNotNull);
-    expect(row.orderId, 101);
+    expect(await db.select(db.outboxSale).get(), isEmpty);
   });
 
   test(
@@ -363,9 +364,7 @@ void main() {
     await syncEngine.start();
     await Future<void>.delayed(const Duration(milliseconds: 50));
 
-    final row = (await db.select(db.outboxSale).get()).single;
-    expect(row.syncedAt, isNotNull);
-    expect(row.orderId, 101);
+    expect(await db.select(db.outboxSale).get(), isEmpty);
     expect(
       adapter.requests.map((r) => r.path),
       contains('/admin/products/offline-catalog'),
@@ -390,6 +389,62 @@ void main() {
     await sub.cancel();
 
     expect(counts.last, 2);
+  });
+
+  test('offline shift + sales replay in the order they happened: start -> sales -> end', () async {
+    await credentialStore.saveAfterPinLogin(adminId: 7, permissions: const [], refreshToken: 'rt');
+    final t0 = DateTime(2026, 12, 12, 9);
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'start', warehouseId: 3, occurredAt: t0);
+    for (final (id, minutes) in [('s1', 5), ('s2', 10)]) {
+      await db.into(db.outboxSale).insert(OutboxSaleCompanion.insert(
+            clientActionId: id,
+            payloadJson: jsonEncode({
+              'cart': {
+                'items': [
+                  {'product_id': 1, 'name': 'W', 'variant': 'L', 'quantity': 1, 'unit_price': 5},
+                ],
+              },
+              'paid_amount': 5,
+            }),
+            createdAt: t0.add(Duration(minutes: minutes)),
+            adminId: const Value(7),
+          ));
+    }
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'end', occurredAt: t0.add(const Duration(hours: 8)));
+    adapter.responses['/admin/shifts/start'] = {'id': 1};
+    adapter.responses['/admin/shifts/end'] = {'id': 1};
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {'client_action_id': 's1', 'order_id': 1, 'lines': []},
+      {'client_action_id': 's2', 'order_id': 2, 'lines': []},
+    ];
+
+    expect(await syncEngine.syncNow(), isTrue);
+
+    final paths = adapter.requests.map((r) => r.path).where((p) => !p.contains('catalog')).toList();
+    expect(paths, ['/admin/shifts/start', '/admin/pos/sync-offline-sales', '/admin/shifts/end']);
+    final start = adapter.requests.first.data as Map<String, dynamic>;
+    expect(start['warehouse_id'], 3);
+    expect(start['occurred_at'], t0.toUtc().toIso8601String());
+    final sales = adapter.requests[1].data as Map<String, dynamic>;
+    expect((sales['actions'] as List).map((a) => a['client_action_id']), ['s1', 's2']);
+    expect(((sales['actions'] as List).first['items'] as List).single['variant'], 'L');
+    // Everything accepted -> the local cache is empty again.
+    expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
+    expect(await db.select(db.outboxSale).get(), isEmpty);
+    expect(syncEngine.state.value.phase, SyncPhase.idle);
+  });
+
+  test('no connection: everything stays queued (survives until the server is back)', () async {
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'start', warehouseId: 3);
+    await insertOutboxSale('action-1');
+    adapter.failingPaths.addAll(['/admin/shifts/start', '/admin/pos/sync-offline-sales']);
+
+    expect(await syncEngine.syncNow(), isFalse);
+
+    expect(await db.select(db.outboxShiftEvent).get(), hasLength(1));
+    expect(await db.select(db.outboxSale).get(), hasLength(1));
+    expect(await syncEngine.hasPendingShiftEvents(7), isTrue);
+    expect(syncEngine.state.value.phase, SyncPhase.offline);
   });
 
   test('pendingCount returns the same stream instance on every access', () {

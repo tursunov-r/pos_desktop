@@ -149,6 +149,43 @@ void main() {
     expect(jsonDecode(row.payloadJson), {
       'cart': cart,
       'paid_amount': 19.98,
+      'payment_method': 'cash_on_delivery',
+      'cash_amount': null,
+      'card_amount': null,
+      'change_amount': 0,
     });
+  });
+
+  test('adjustStock: shows the shift warehouse stock (per variant) minus not-yet-synced sales', () async {
+    await db.into(db.warehouseStockCache).insert(WarehouseStockCacheCompanion.insert(
+          warehouseId: 3, productId: 1, variant: '', systemQty: 7, productName: 'A', productCode: 'a'));
+    await db.into(db.warehouseStockCache).insert(WarehouseStockCacheCompanion.insert(
+          warehouseId: 3, productId: 2, variant: 'S', systemQty: 4, productName: 'B', productCode: 'b'));
+    await db.into(db.warehouseStockCache).insert(WarehouseStockCacheCompanion.insert(
+          warehouseId: 3, productId: 2, variant: 'M', systemQty: 6, productName: 'B', productCode: 'b'));
+    await repository.placeOrderOffline({
+      'items': [
+        {'product_id': 1, 'variant': null, 'quantity': 2, 'unit_price': 1},
+        {'product_id': 2, 'variant': 'M', 'quantity': 1, 'unit_price': 1},
+      ],
+    });
+
+    const a = PosProduct(
+        id: 1, name: 'A', code: 'a', thumbnail: null, unitPrice: 1, currentStock: 100, tax: 0, taxModel: 'exclude', variation: null);
+    const b = PosProduct(
+        id: 2, name: 'B', code: 'b', thumbnail: null, unitPrice: 1, currentStock: 100, tax: 0, taxModel: 'exclude',
+        variation: [
+          {'type': 'S', 'qty': 50},
+          {'type': 'M', 'qty': 50},
+        ]);
+    const c = PosProduct(
+        id: 9, name: 'C', code: 'c', thumbnail: null, unitPrice: 1, currentStock: 12, tax: 0, taxModel: 'exclude', variation: null);
+
+    final out = await repository.adjustStock([a, b, c], warehouseId: 3);
+
+    expect(out[0].currentStock, 5); // 7 in warehouse - 2 sold offline
+    expect(out[1].currentStock, 9); // 4 + 6 - 1
+    expect(out[1].inStockVariants.map((v) => (v.type, v.qty)), [('S', 4), ('M', 5)]);
+    expect(out[2].currentStock, 12); // not in the warehouse cache: as given
   });
 }

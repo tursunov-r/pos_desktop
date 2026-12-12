@@ -43,6 +43,15 @@ class OutboxSale extends Table {
   BoolColumn get needsAttention =>
       boolean().withDefault(const Constant(false))();
 
+  /// Who made the sale - it's replayed with THAT admin's session, so it is
+  /// attributed (and lands in the cash register of their shift) correctly
+  /// even if another employee is logged in when the sync happens. Null for
+  /// rows queued before schema v2 (synced as whoever is logged in).
+  IntColumn get adminId => integer().nullable()();
+
+  /// Last server/network error for this row, shown in the sync status.
+  TextColumn get lastError => text().nullable()();
+
   @override
   Set<Column> get primaryKey => {clientActionId};
 }
@@ -59,4 +68,35 @@ class OutboxRevisionItem extends Table {
 
   @override
   Set<Column> get primaryKey => {clientActionId};
+}
+
+/// Shift start/end done while the server was unreachable. Replayed in
+/// chronological order together with [OutboxSale] rows of the same admin
+/// (a sale has to reach the server while its shift is open there).
+class OutboxShiftEvent extends Table {
+  TextColumn get clientActionId => text()();
+  IntColumn get adminId => integer()();
+
+  /// 'start' | 'end'
+  TextColumn get type => text()();
+  IntColumn get warehouseId => integer().nullable()();
+
+  /// When it really happened on the terminal (sent as `occurred_at`).
+  DateTimeColumn get occurredAt => dateTime()();
+  DateTimeColumn get syncedAt => dateTime().nullable()();
+  TextColumn get lastError => text().nullable()();
+
+  @override
+  Set<Column> get primaryKey => {clientActionId};
+}
+
+/// Small local key/value store (JSON values): the in-progress offline cart,
+/// the last known shift state, cached warehouse list, etc. - whatever has
+/// to survive an app restart while the server is unreachable.
+class LocalKv extends Table {
+  TextColumn get key => text()();
+  TextColumn get value => text()();
+
+  @override
+  Set<Column> get primaryKey => {key};
 }

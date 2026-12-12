@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/connectivity/connectivity_service.dart';
+import '../../core/db/local_store.dart';
 import '../../core/format/money.dart';
+import '../../core/network/api_client.dart';
 import '../receipt/receipt_data.dart';
 import '../receipt/receipt_printer_service.dart';
 import '../shift/shift_bar.dart';
@@ -47,7 +50,7 @@ class _CartLine {
 
   /// Identity of the row across cart refreshes (keeps the row's text fields
   /// alive while the server answers).
-  String get key => itemId != null ? 'i$itemId' : 'p$productId';
+  String get key => itemId != null ? 'i$itemId' : 'p$productId/${variant ?? ''}';
 }
 
 /// Trims "12.50" -> "12.5", "12.00" -> "12".
@@ -83,6 +86,9 @@ class PosScreen extends StatefulWidget {
     required this.receiptPrinterService,
     this.shiftController,
     this.sellerName,
+    this.adminId,
+    this.store,
+    this.onSaleCompleted,
   });
 
   final PosRepository repository;
@@ -95,6 +101,16 @@ class PosScreen extends StatefulWidget {
 
   /// The logged-in admin, shown as "Продавец".
   final String? sellerName;
+
+  /// Offline sales are recorded under this admin.
+  final int? adminId;
+
+  /// Where the offline cart is kept, so it survives an app restart.
+  final LocalStore? store;
+
+  /// Called after every sale (`offline`: it was queued) - kicks the sync /
+  /// the stock refresh.
+  final void Function(bool offline)? onSaleCompleted;
 
   @override
   State<PosScreen> createState() => _PosScreenState();
@@ -111,7 +127,15 @@ class _PosScreenState extends State<PosScreen> {
   bool _searchedOnce = false;
 
   Map<String, dynamic>? _cart;
+  /// The order while the server is unreachable (persisted in [_store]).
   final List<Map<String, dynamic>> _offlineCartItems = [];
+
+  /// Server-cart lines that were taken over into the offline cart when the
+  /// connection dropped - removed from the server cart once it's back, so
+  /// they can't be sold a second time.
+  final List<int> _serverCleanupIds = [];
+  bool _reconciling = false;
+  StreamSubscription<bool>? _onlineSub;
   int _heldCount = 0;
 
   bool _busy = false;
@@ -124,6 +148,7 @@ class _PosScreenState extends State<PosScreen> {
   void initState() {
     super.initState();
     widget.shiftController?.addListener(_onShiftChanged);
+    _onlineSub = widget.connectivityService.onlineStream.listen((_) => _refreshIsOnline());
     _init();
   }
 
@@ -137,6 +162,7 @@ class _PosScreenState extends State<PosScreen> {
   @override
   void dispose() {
     widget.shiftController?.removeListener(_onShiftChanged);
+    _onlineSub?.cancel();
     _searchDebounce?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();
@@ -144,15 +170,138 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   Future<void> _init() async {
+    await _loadOfflineCart();
     if (await _refreshIsOnline()) {
       await Future.wait([_refreshCart(), _refreshHeldCount()]);
+      await _reconcileOnline();
     }
   }
 
   Future<bool> _refreshIsOnline() async {
     final isOnline = await widget.connectivityService.isOnlineNow();
-    if (mounted && isOnline != _isOnline) setState(() => _isOnline = isOnline);
+    if (mounted && isOnline != _isOnline) {
+      setState(() => _isOnline = isOnline);
+      if (isOnline) {
+        unawaited(_reconcileOnline());
+      } else {
+        _takeServerCartOffline();
+      }
+    }
     return isOnline;
+  }
+
+  // ---------------------------------------------------------- offline cart
+
+  String get _offlineCartKey => 'pos.offline_cart.${widget.adminId ?? 0}';
+
+  Future<void> _loadOfflineCart() async {
+    final saved = await widget.store?.readMap(_offlineCartKey);
+    if (saved == null || !mounted) return;
+    setState(() {
+      _offlineCartItems
+        ..clear()
+        ..addAll(((saved['items'] as List?) ?? const []).map((e) => Map<String, dynamic>.from(e as Map)));
+      _serverCleanupIds
+        ..clear()
+        ..addAll(((saved['cleanup'] as List?) ?? const []).map((e) => (e as num).toInt()));
+    });
+  }
+
+  Future<void> _saveOfflineCart() async {
+    final store = widget.store;
+    if (store == null) return;
+    if (_offlineCartItems.isEmpty && _serverCleanupIds.isEmpty) {
+      await store.remove(_offlineCartKey);
+    } else {
+      await store.write(_offlineCartKey, {'items': _offlineCartItems, 'cleanup': _serverCleanupIds});
+    }
+  }
+
+  /// Every change to the offline cart goes through here: UI + persisted.
+  void _updateOffline(VoidCallback change) {
+    setState(change);
+    unawaited(_saveOfflineCart());
+  }
+
+  static String? _variantOf(Map<String, dynamic> item) {
+    final v = item['variant']?.toString();
+    return v == null || v.isEmpty ? null : v;
+  }
+
+  /// Connection lost with an order in the server cart: carry on with the
+  /// same lines in the offline cart.
+  void _takeServerCartOffline() {
+    final items = ((_cart?['items'] as List?) ?? const []).cast<Map<String, dynamic>>();
+    if (items.isEmpty || _offlineCartItems.isNotEmpty || !mounted) return;
+    _updateOffline(() {
+      for (final item in items) {
+        final price = (item['price'] as num?)?.toDouble() ?? 0;
+        _offlineCartItems.add({
+          'product_id': (item['product_id'] as num).toInt(),
+          'name': item['product_name']?.toString() ?? '',
+          'code': item['product_code']?.toString(),
+          'variant': _variantOf(item),
+          'quantity': (item['quantity'] as num?)?.toInt() ?? 1,
+          'unit_price': price,
+          'original_price': (item['original_price'] as num?)?.toDouble() ?? price,
+        });
+        final id = (item['id'] as num?)?.toInt();
+        if (id != null) _serverCleanupIds.add(id);
+      }
+      _cart = null;
+    });
+  }
+
+  /// Server back: clear the server-cart lines taken offline, then move the
+  /// offline order (if any) into the server cart so it can be finished with
+  /// any payment method, discounts, etc. Whatever can't be moved stays in
+  /// the offline cart (and can still be sold for cash, queued).
+  Future<void> _reconcileOnline() async {
+    if (_reconciling || !mounted) return;
+    if (_serverCleanupIds.isEmpty && _offlineCartItems.isEmpty) return;
+    _reconciling = true;
+    setState(() => _busy = true);
+    try {
+      for (final id in List.of(_serverCleanupIds)) {
+        try {
+          await _repo.removeItem(id);
+        } catch (e) {
+          if (ApiClient.isConnectionFailure(e)) return;
+          // Already gone (sold/removed elsewhere) - nothing to clean up.
+        }
+        _updateOffline(() => _serverCleanupIds.remove(id));
+      }
+      for (final item in List.of(_offlineCartItems)) {
+        final productId = item['product_id'] as int;
+        final variant = item['variant'] as String?;
+        Map<String, dynamic> cart;
+        try {
+          cart = await _repo.addToCart(
+            productId: productId,
+            variant: variant,
+            quantity: (item['quantity'] as num).toInt(),
+          );
+          final price = (item['unit_price'] as num).toDouble();
+          final original = (item['original_price'] as num?)?.toDouble() ?? price;
+          if ((price - original).abs() > 0.004) {
+            final line = ((cart['items'] as List?) ?? const []).cast<Map<String, dynamic>>().where(
+                  (l) => (l['product_id'] as num).toInt() == productId && (l['variant'] ?? '') == (variant ?? ''),
+                );
+            if (line.isNotEmpty) await _repo.updatePrice((line.first['id'] as num).toInt(), price);
+          }
+        } catch (e) {
+          if (!ApiClient.isConnectionFailure(e)) {
+            _setError('«${item['name']}»: ${apiErrorMessage(e, 'не удалось перенести в корзину')} — позиция осталась в офлайн-заказе');
+          }
+          return;
+        }
+        _updateOffline(() => _offlineCartItems.remove(item));
+      }
+    } finally {
+      _reconciling = false;
+      await _refreshCart();
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   void _focusSearch() {
@@ -197,7 +346,8 @@ class _PosScreenState extends State<PosScreen> {
     });
     try {
       final isOnline = await _refreshIsOnline();
-      final results = isOnline ? await _repo.searchProduct(query) : await _repo.searchProductOffline(query);
+      final found = isOnline ? await _repo.searchProduct(query) : await _repo.searchProductOffline(query);
+      final results = await _repo.adjustStock(found, warehouseId: widget.shiftController?.status.warehouseId);
       if (!mounted || seq != _searchSeq) return;
       setState(() {
         _searchResults = results;
@@ -262,8 +412,8 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   List<_CartLine> get _lines {
-    if (_isOnline || _offlineCartItems.isEmpty) {
-      final items = (_cart?['items'] as List?) ?? const [];
+    if (_offlineCartItems.isEmpty) {
+      final items = (_isOnline ? (_cart?['items'] as List?) : null) ?? const [];
       return items.cast<Map<String, dynamic>>().map((item) {
         final productId = (item['product_id'] as num).toInt();
         return _CartLine(
@@ -286,6 +436,7 @@ class _PosScreenState extends State<PosScreen> {
         productId: item['product_id'] as int,
         name: item['name']?.toString() ?? '',
         code: item['code']?.toString(),
+        variant: item['variant'] as String?,
         price: price,
         originalPrice: original,
         discountPercent: original > 0 ? math.max(0, (original - price) / original * 100) : 0,
@@ -303,16 +454,12 @@ class _PosScreenState extends State<PosScreen> {
     return (_cart?['total'] as num?)?.toDouble() ?? 0;
   }
 
-  Map<String, dynamic> _offlineItem(int productId) => _offlineCartItems.firstWhere((i) => i['product_id'] == productId);
+  Map<String, dynamic> _offlineItem(_CartLine line) => _offlineCartItems
+      .firstWhere((i) => i['product_id'] == line.productId && i['variant'] == line.variant);
 
   Future<void> _addProduct(PosProduct product) async {
     String? variant;
     if (product.hasVariants) {
-      final isOnline = await _refreshIsOnline();
-      if (!isOnline) {
-        _setError('Товар с вариантами нельзя продать без связи с сервером');
-        return;
-      }
       final variants = product.inStockVariants;
       if (variants.isEmpty) {
         _setError('«${product.name}»: нет вариантов в наличии');
@@ -356,38 +503,40 @@ class _PosScreenState extends State<PosScreen> {
 
   Future<void> _addToCart(PosProduct product, String? variant) async {
     _setError(null);
-    if (!await _refreshIsOnline()) {
-      setState(() {
-        final index = _offlineCartItems.indexWhere((item) => item['product_id'] == product.id);
-        if (index == -1) {
-          _offlineCartItems.add({
-            'product_id': product.id,
-            'name': product.name,
-            'code': product.code,
-            'quantity': 1,
-            'unit_price': product.unitPrice,
-            'original_price': product.unitPrice,
-          });
-        } else {
-          final item = _offlineCartItems[index];
-          item['quantity'] = (item['quantity'] as int) + 1;
-        }
-      });
-      return;
+    if (await _refreshIsOnline() && _offlineCartItems.isEmpty) {
+      final existing = _lines.where((l) => l.productId == product.id && l.variant == variant && l.itemId != null);
+      final ok = await _mutateCart(
+        () => existing.isNotEmpty
+            ? _repo.updateQuantity(existing.first.itemId!, existing.first.quantity + 1)
+            : _repo.addToCart(productId: product.id, variant: variant),
+        'Не удалось добавить товар',
+      );
+      // Server dropped out mid-request: the cart is offline now, add there.
+      if (ok || _isOnline) return;
     }
-    final existing = _lines.where((l) => l.productId == product.id && l.variant == variant && l.itemId != null);
-    await _mutateCart(
-      () => existing.isNotEmpty
-          ? _repo.updateQuantity(existing.first.itemId!, existing.first.quantity + 1)
-          : _repo.addToCart(productId: product.id, variant: variant),
-      'Не удалось добавить товар',
-    );
+    _updateOffline(() {
+      final index = _offlineCartItems.indexWhere((item) => item['product_id'] == product.id && item['variant'] == variant);
+      if (index == -1) {
+        _offlineCartItems.add({
+          'product_id': product.id,
+          'name': product.name,
+          'code': product.code,
+          'variant': variant,
+          'quantity': 1,
+          'unit_price': product.unitPrice,
+          'original_price': product.unitPrice,
+        });
+      } else {
+        final item = _offlineCartItems[index];
+        item['quantity'] = (item['quantity'] as int) + 1;
+      }
+    });
   }
 
   Future<void> _changeQuantity(_CartLine line, int quantity) async {
     if (quantity < 1) return;
     if (line.itemId == null) {
-      setState(() => _offlineItem(line.productId)['quantity'] = quantity);
+      _updateOffline(() => _offlineItem(line)['quantity'] = quantity);
       return;
     }
     await _mutateCart(() => _repo.updateQuantity(line.itemId!, quantity), 'Не удалось изменить количество');
@@ -396,7 +545,7 @@ class _PosScreenState extends State<PosScreen> {
   /// `PUT /price-update` - the cashier typed the unit price.
   Future<void> _changePrice(_CartLine line, double price) async {
     if (line.itemId == null) {
-      setState(() => _offlineItem(line.productId)['unit_price'] = _round2(price));
+      _updateOffline(() => _offlineItem(line)['unit_price'] = _round2(price));
       return;
     }
     await _mutateCart(() => _repo.updatePrice(line.itemId!, price), 'Не удалось изменить цену');
@@ -406,7 +555,7 @@ class _PosScreenState extends State<PosScreen> {
   /// counts it from original_price, same as the live preview in the row.
   Future<void> _changePercent(_CartLine line, double percent) async {
     if (line.itemId == null) {
-      setState(() => _offlineItem(line.productId)['unit_price'] = _round2(line.basePrice * (1 - percent / 100)));
+      _updateOffline(() => _offlineItem(line)['unit_price'] = _round2(line.basePrice * (1 - percent / 100)));
       return;
     }
     await _mutateCart(() => _repo.updateDiscountPercent(line.itemId!, percent), 'Не удалось изменить скидку');
@@ -414,7 +563,7 @@ class _PosScreenState extends State<PosScreen> {
 
   Future<void> _removeLine(_CartLine line) async {
     if (line.itemId == null) {
-      setState(() => _offlineCartItems.removeWhere((i) => i['product_id'] == line.productId));
+      _updateOffline(() => _offlineCartItems.remove(_offlineItem(line)));
       return;
     }
     await _mutateCart(() => _repo.removeItem(line.itemId!), 'Не удалось удалить товар');
@@ -422,7 +571,7 @@ class _PosScreenState extends State<PosScreen> {
 
   /// Runs a cart mutation; every `/admin/pos/*` cart call answers with the
   /// updated cart (if one ever doesn't, the cart is simply re-read).
-  Future<void> _mutateCart(Future<Map<String, dynamic>> Function() call, String errorFallback) async {
+  Future<bool> _mutateCart(Future<Map<String, dynamic>> Function() call, String errorFallback) async {
     _setError(null);
     setState(() => _busy = true);
     try {
@@ -432,9 +581,18 @@ class _PosScreenState extends State<PosScreen> {
       } else {
         await _refreshCart();
       }
+      return true;
     } catch (e) {
-      _setError(apiErrorMessage(e, errorFallback));
-      await _refreshCart();
+      if (ApiClient.isConnectionFailure(e)) {
+        // Lost the server: switch this order to the offline cart.
+        if (mounted) setState(() => _isOnline = false);
+        _takeServerCartOffline();
+        _setError('Нет связи с сервером — заказ продолжается офлайн');
+      } else {
+        _setError(apiErrorMessage(e, errorFallback));
+        await _refreshCart();
+      }
+      return false;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -596,7 +754,7 @@ class _PosScreenState extends State<PosScreen> {
     if (!mounted) return;
     final payment = await showDialog<PaymentResult>(
       context: context,
-      builder: (context) => PaymentDialog(total: total, allowNonCash: isOnline && !_usingOfflineCart),
+      builder: (context) => PaymentDialog(total: total, offline: !isOnline),
     );
     if (payment == null) {
       _focusSearch();
@@ -611,27 +769,38 @@ class _PosScreenState extends State<PosScreen> {
     Map<String, dynamic>? orderMap;
     try {
       String receiptNumber;
+      var queuedOffline = false;
       if (await _refreshIsOnline() && !_usingOfflineCart) {
-        final result = await _repo.placeOrder(
-          paymentMethod: payment.paymentMethod,
-          paidAmount: payment.paidAmount,
-          changeAmount: payment.changeAmount,
-          cashAmount: payment.paymentMethod == 'mixed' ? payment.cashAmount : null,
-        );
-        orderMap = result['order'] as Map<String, dynamic>?;
-        receiptNumber = orderMap?['id']?.toString() ?? 'б/н';
-        await _refreshCart();
-      } else {
-        if (payment.paymentMethod != 'cash_on_delivery') {
-          throw StateError('offline non-cash');
+        try {
+          final result = await _repo.placeOrder(
+            paymentMethod: payment.paymentMethod,
+            paidAmount: payment.paidAmount,
+            changeAmount: payment.changeAmount,
+            cashAmount: payment.paymentMethod == 'mixed' ? payment.cashAmount : null,
+          );
+          orderMap = result['order'] as Map<String, dynamic>?;
+          receiptNumber = orderMap?['id']?.toString() ?? 'б/н';
+          await _refreshCart();
+        } catch (e) {
+          // Only when the request never reached the server (no connection /
+          // connect timeout) is it safe to fall back to an offline sale - a
+          // lost RESPONSE may mean the order was in fact placed.
+          final neverSent = e is DioException &&
+              e.response == null &&
+              (e.type == DioExceptionType.connectionError || e.type == DioExceptionType.connectionTimeout);
+          if (!neverSent) rethrow;
+          setState(() => _isOnline = false);
+          _takeServerCartOffline();
+          await _queueOfflineSale(lines, payment);
+          queuedOffline = true;
+          receiptNumber = 'офлайн-${DateTime.now().millisecondsSinceEpoch}';
         }
-        final items = lines
-            .map((l) => {'product_id': l.productId, 'name': l.name, 'quantity': l.quantity, 'unit_price': l.price})
-            .toList();
-        await _repo.placeOrderOffline({'items': items}, paidAmount: payment.paidAmount);
-        setState(() => _offlineCartItems.clear());
+      } else {
+        await _queueOfflineSale(lines, payment);
+        queuedOffline = true;
         receiptNumber = 'офлайн-${DateTime.now().millisecondsSinceEpoch}';
       }
+      widget.onSaleCompleted?.call(queuedOffline);
 
       _showSnack(
         payment.changeAmount > 0
@@ -647,6 +816,25 @@ class _PosScreenState extends State<PosScreen> {
       if (mounted) setState(() => _busy = false);
       _focusSearch();
     }
+  }
+
+  /// Writes the sale to the local outbox (synced later, see SyncEngine) and
+  /// empties the offline cart.
+  Future<void> _queueOfflineSale(List<_CartLine> lines, PaymentResult payment) async {
+    final items = [
+      for (final l in lines)
+        {'product_id': l.productId, 'name': l.name, 'variant': l.variant, 'quantity': l.quantity, 'unit_price': l.price},
+    ];
+    await _repo.placeOrderOffline(
+      {'items': items},
+      paidAmount: payment.paidAmount,
+      adminId: widget.adminId,
+      paymentMethod: payment.paymentMethod,
+      cashAmount: payment.cashAmount,
+      cardAmount: payment.cardAmount,
+      changeAmount: payment.changeAmount,
+    );
+    _updateOffline(_offlineCartItems.clear);
   }
 
   /// Receipt data per the shared spec (docs, section 7): the line items and
@@ -755,7 +943,7 @@ class _PosScreenState extends State<PosScreen> {
           if (!_isOnline)
             const Padding(
               padding: EdgeInsets.only(top: 4),
-              child: Text('Нет связи — поиск по локальному каталогу, оплата только наличными',
+              child: Text('Нет связи — поиск по локальному каталогу, заказы сохраняются на кассе до синхронизации',
                   style: TextStyle(color: Colors.orange)),
             ),
           if (_errorMessage != null)
@@ -930,7 +1118,7 @@ class _PosScreenState extends State<PosScreen> {
                 info(
                   _isOnline ? Icons.cloud_done_outlined : Icons.cloud_off,
                   'Связь',
-                  _isOnline ? 'онлайн' : 'офлайн — только наличные',
+                  _isOnline ? 'онлайн' : 'офлайн — данные в очереди',
                   color: _isOnline ? Colors.green.shade700 : Colors.orange.shade800,
                 ),
               ],

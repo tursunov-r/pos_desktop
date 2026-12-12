@@ -1072,6 +1072,28 @@ class $OutboxSaleTable extends OutboxSale
     ),
     defaultValue: const Constant(false),
   );
+  static const VerificationMeta _adminIdMeta = const VerificationMeta(
+    'adminId',
+  );
+  @override
+  late final GeneratedColumn<int> adminId = GeneratedColumn<int>(
+    'admin_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _lastErrorMeta = const VerificationMeta(
+    'lastError',
+  );
+  @override
+  late final GeneratedColumn<String> lastError = GeneratedColumn<String>(
+    'last_error',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     clientActionId,
@@ -1080,6 +1102,8 @@ class $OutboxSaleTable extends OutboxSale
     syncedAt,
     orderId,
     needsAttention,
+    adminId,
+    lastError,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -1144,6 +1168,18 @@ class $OutboxSaleTable extends OutboxSale
         ),
       );
     }
+    if (data.containsKey('admin_id')) {
+      context.handle(
+        _adminIdMeta,
+        adminId.isAcceptableOrUnknown(data['admin_id']!, _adminIdMeta),
+      );
+    }
+    if (data.containsKey('last_error')) {
+      context.handle(
+        _lastErrorMeta,
+        lastError.isAcceptableOrUnknown(data['last_error']!, _lastErrorMeta),
+      );
+    }
     return context;
   }
 
@@ -1177,6 +1213,14 @@ class $OutboxSaleTable extends OutboxSale
         DriftSqlType.bool,
         data['${effectivePrefix}needs_attention'],
       )!,
+      adminId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}admin_id'],
+      ),
+      lastError: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_error'],
+      ),
     );
   }
 
@@ -1193,6 +1237,15 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
   final DateTime? syncedAt;
   final int? orderId;
   final bool needsAttention;
+
+  /// Who made the sale - it's replayed with THAT admin's session, so it is
+  /// attributed (and lands in the cash register of their shift) correctly
+  /// even if another employee is logged in when the sync happens. Null for
+  /// rows queued before schema v2 (synced as whoever is logged in).
+  final int? adminId;
+
+  /// Last server/network error for this row, shown in the sync status.
+  final String? lastError;
   const OutboxSaleData({
     required this.clientActionId,
     required this.payloadJson,
@@ -1200,6 +1253,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
     this.syncedAt,
     this.orderId,
     required this.needsAttention,
+    this.adminId,
+    this.lastError,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -1214,6 +1269,12 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
       map['order_id'] = Variable<int>(orderId);
     }
     map['needs_attention'] = Variable<bool>(needsAttention);
+    if (!nullToAbsent || adminId != null) {
+      map['admin_id'] = Variable<int>(adminId);
+    }
+    if (!nullToAbsent || lastError != null) {
+      map['last_error'] = Variable<String>(lastError);
+    }
     return map;
   }
 
@@ -1229,6 +1290,12 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
           ? const Value.absent()
           : Value(orderId),
       needsAttention: Value(needsAttention),
+      adminId: adminId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(adminId),
+      lastError: lastError == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastError),
     );
   }
 
@@ -1244,6 +1311,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
       syncedAt: serializer.fromJson<DateTime?>(json['syncedAt']),
       orderId: serializer.fromJson<int?>(json['orderId']),
       needsAttention: serializer.fromJson<bool>(json['needsAttention']),
+      adminId: serializer.fromJson<int?>(json['adminId']),
+      lastError: serializer.fromJson<String?>(json['lastError']),
     );
   }
   @override
@@ -1256,6 +1325,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
       'syncedAt': serializer.toJson<DateTime?>(syncedAt),
       'orderId': serializer.toJson<int?>(orderId),
       'needsAttention': serializer.toJson<bool>(needsAttention),
+      'adminId': serializer.toJson<int?>(adminId),
+      'lastError': serializer.toJson<String?>(lastError),
     };
   }
 
@@ -1266,6 +1337,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
     Value<DateTime?> syncedAt = const Value.absent(),
     Value<int?> orderId = const Value.absent(),
     bool? needsAttention,
+    Value<int?> adminId = const Value.absent(),
+    Value<String?> lastError = const Value.absent(),
   }) => OutboxSaleData(
     clientActionId: clientActionId ?? this.clientActionId,
     payloadJson: payloadJson ?? this.payloadJson,
@@ -1273,6 +1346,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
     syncedAt: syncedAt.present ? syncedAt.value : this.syncedAt,
     orderId: orderId.present ? orderId.value : this.orderId,
     needsAttention: needsAttention ?? this.needsAttention,
+    adminId: adminId.present ? adminId.value : this.adminId,
+    lastError: lastError.present ? lastError.value : this.lastError,
   );
   OutboxSaleData copyWithCompanion(OutboxSaleCompanion data) {
     return OutboxSaleData(
@@ -1288,6 +1363,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
       needsAttention: data.needsAttention.present
           ? data.needsAttention.value
           : this.needsAttention,
+      adminId: data.adminId.present ? data.adminId.value : this.adminId,
+      lastError: data.lastError.present ? data.lastError.value : this.lastError,
     );
   }
 
@@ -1299,7 +1376,9 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
           ..write('createdAt: $createdAt, ')
           ..write('syncedAt: $syncedAt, ')
           ..write('orderId: $orderId, ')
-          ..write('needsAttention: $needsAttention')
+          ..write('needsAttention: $needsAttention, ')
+          ..write('adminId: $adminId, ')
+          ..write('lastError: $lastError')
           ..write(')'))
         .toString();
   }
@@ -1312,6 +1391,8 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
     syncedAt,
     orderId,
     needsAttention,
+    adminId,
+    lastError,
   );
   @override
   bool operator ==(Object other) =>
@@ -1322,7 +1403,9 @@ class OutboxSaleData extends DataClass implements Insertable<OutboxSaleData> {
           other.createdAt == this.createdAt &&
           other.syncedAt == this.syncedAt &&
           other.orderId == this.orderId &&
-          other.needsAttention == this.needsAttention);
+          other.needsAttention == this.needsAttention &&
+          other.adminId == this.adminId &&
+          other.lastError == this.lastError);
 }
 
 class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
@@ -1332,6 +1415,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
   final Value<DateTime?> syncedAt;
   final Value<int?> orderId;
   final Value<bool> needsAttention;
+  final Value<int?> adminId;
+  final Value<String?> lastError;
   final Value<int> rowid;
   const OutboxSaleCompanion({
     this.clientActionId = const Value.absent(),
@@ -1340,6 +1425,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
     this.syncedAt = const Value.absent(),
     this.orderId = const Value.absent(),
     this.needsAttention = const Value.absent(),
+    this.adminId = const Value.absent(),
+    this.lastError = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   OutboxSaleCompanion.insert({
@@ -1349,6 +1436,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
     this.syncedAt = const Value.absent(),
     this.orderId = const Value.absent(),
     this.needsAttention = const Value.absent(),
+    this.adminId = const Value.absent(),
+    this.lastError = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : clientActionId = Value(clientActionId),
        payloadJson = Value(payloadJson),
@@ -1360,6 +1449,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
     Expression<DateTime>? syncedAt,
     Expression<int>? orderId,
     Expression<bool>? needsAttention,
+    Expression<int>? adminId,
+    Expression<String>? lastError,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -1369,6 +1460,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
       if (syncedAt != null) 'synced_at': syncedAt,
       if (orderId != null) 'order_id': orderId,
       if (needsAttention != null) 'needs_attention': needsAttention,
+      if (adminId != null) 'admin_id': adminId,
+      if (lastError != null) 'last_error': lastError,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -1380,6 +1473,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
     Value<DateTime?>? syncedAt,
     Value<int?>? orderId,
     Value<bool>? needsAttention,
+    Value<int?>? adminId,
+    Value<String?>? lastError,
     Value<int>? rowid,
   }) {
     return OutboxSaleCompanion(
@@ -1389,6 +1484,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
       syncedAt: syncedAt ?? this.syncedAt,
       orderId: orderId ?? this.orderId,
       needsAttention: needsAttention ?? this.needsAttention,
+      adminId: adminId ?? this.adminId,
+      lastError: lastError ?? this.lastError,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -1414,6 +1511,12 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
     if (needsAttention.present) {
       map['needs_attention'] = Variable<bool>(needsAttention.value);
     }
+    if (adminId.present) {
+      map['admin_id'] = Variable<int>(adminId.value);
+    }
+    if (lastError.present) {
+      map['last_error'] = Variable<String>(lastError.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -1429,6 +1532,8 @@ class OutboxSaleCompanion extends UpdateCompanion<OutboxSaleData> {
           ..write('syncedAt: $syncedAt, ')
           ..write('orderId: $orderId, ')
           ..write('needsAttention: $needsAttention, ')
+          ..write('adminId: $adminId, ')
+          ..write('lastError: $lastError, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -1876,6 +1981,700 @@ class OutboxRevisionItemCompanion
   }
 }
 
+class $OutboxShiftEventTable extends OutboxShiftEvent
+    with TableInfo<$OutboxShiftEventTable, OutboxShiftEventData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $OutboxShiftEventTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _clientActionIdMeta = const VerificationMeta(
+    'clientActionId',
+  );
+  @override
+  late final GeneratedColumn<String> clientActionId = GeneratedColumn<String>(
+    'client_action_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _adminIdMeta = const VerificationMeta(
+    'adminId',
+  );
+  @override
+  late final GeneratedColumn<int> adminId = GeneratedColumn<int>(
+    'admin_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _typeMeta = const VerificationMeta('type');
+  @override
+  late final GeneratedColumn<String> type = GeneratedColumn<String>(
+    'type',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _warehouseIdMeta = const VerificationMeta(
+    'warehouseId',
+  );
+  @override
+  late final GeneratedColumn<int> warehouseId = GeneratedColumn<int>(
+    'warehouse_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _occurredAtMeta = const VerificationMeta(
+    'occurredAt',
+  );
+  @override
+  late final GeneratedColumn<DateTime> occurredAt = GeneratedColumn<DateTime>(
+    'occurred_at',
+    aliasedName,
+    false,
+    type: DriftSqlType.dateTime,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _syncedAtMeta = const VerificationMeta(
+    'syncedAt',
+  );
+  @override
+  late final GeneratedColumn<DateTime> syncedAt = GeneratedColumn<DateTime>(
+    'synced_at',
+    aliasedName,
+    true,
+    type: DriftSqlType.dateTime,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _lastErrorMeta = const VerificationMeta(
+    'lastError',
+  );
+  @override
+  late final GeneratedColumn<String> lastError = GeneratedColumn<String>(
+    'last_error',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    clientActionId,
+    adminId,
+    type,
+    warehouseId,
+    occurredAt,
+    syncedAt,
+    lastError,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'outbox_shift_event';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<OutboxShiftEventData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('client_action_id')) {
+      context.handle(
+        _clientActionIdMeta,
+        clientActionId.isAcceptableOrUnknown(
+          data['client_action_id']!,
+          _clientActionIdMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_clientActionIdMeta);
+    }
+    if (data.containsKey('admin_id')) {
+      context.handle(
+        _adminIdMeta,
+        adminId.isAcceptableOrUnknown(data['admin_id']!, _adminIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_adminIdMeta);
+    }
+    if (data.containsKey('type')) {
+      context.handle(
+        _typeMeta,
+        type.isAcceptableOrUnknown(data['type']!, _typeMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_typeMeta);
+    }
+    if (data.containsKey('warehouse_id')) {
+      context.handle(
+        _warehouseIdMeta,
+        warehouseId.isAcceptableOrUnknown(
+          data['warehouse_id']!,
+          _warehouseIdMeta,
+        ),
+      );
+    }
+    if (data.containsKey('occurred_at')) {
+      context.handle(
+        _occurredAtMeta,
+        occurredAt.isAcceptableOrUnknown(data['occurred_at']!, _occurredAtMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_occurredAtMeta);
+    }
+    if (data.containsKey('synced_at')) {
+      context.handle(
+        _syncedAtMeta,
+        syncedAt.isAcceptableOrUnknown(data['synced_at']!, _syncedAtMeta),
+      );
+    }
+    if (data.containsKey('last_error')) {
+      context.handle(
+        _lastErrorMeta,
+        lastError.isAcceptableOrUnknown(data['last_error']!, _lastErrorMeta),
+      );
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {clientActionId};
+  @override
+  OutboxShiftEventData map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return OutboxShiftEventData(
+      clientActionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}client_action_id'],
+      )!,
+      adminId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}admin_id'],
+      )!,
+      type: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}type'],
+      )!,
+      warehouseId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}warehouse_id'],
+      ),
+      occurredAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.dateTime,
+        data['${effectivePrefix}occurred_at'],
+      )!,
+      syncedAt: attachedDatabase.typeMapping.read(
+        DriftSqlType.dateTime,
+        data['${effectivePrefix}synced_at'],
+      ),
+      lastError: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}last_error'],
+      ),
+    );
+  }
+
+  @override
+  $OutboxShiftEventTable createAlias(String alias) {
+    return $OutboxShiftEventTable(attachedDatabase, alias);
+  }
+}
+
+class OutboxShiftEventData extends DataClass
+    implements Insertable<OutboxShiftEventData> {
+  final String clientActionId;
+  final int adminId;
+
+  /// 'start' | 'end'
+  final String type;
+  final int? warehouseId;
+
+  /// When it really happened on the terminal (sent as `occurred_at`).
+  final DateTime occurredAt;
+  final DateTime? syncedAt;
+  final String? lastError;
+  const OutboxShiftEventData({
+    required this.clientActionId,
+    required this.adminId,
+    required this.type,
+    this.warehouseId,
+    required this.occurredAt,
+    this.syncedAt,
+    this.lastError,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['client_action_id'] = Variable<String>(clientActionId);
+    map['admin_id'] = Variable<int>(adminId);
+    map['type'] = Variable<String>(type);
+    if (!nullToAbsent || warehouseId != null) {
+      map['warehouse_id'] = Variable<int>(warehouseId);
+    }
+    map['occurred_at'] = Variable<DateTime>(occurredAt);
+    if (!nullToAbsent || syncedAt != null) {
+      map['synced_at'] = Variable<DateTime>(syncedAt);
+    }
+    if (!nullToAbsent || lastError != null) {
+      map['last_error'] = Variable<String>(lastError);
+    }
+    return map;
+  }
+
+  OutboxShiftEventCompanion toCompanion(bool nullToAbsent) {
+    return OutboxShiftEventCompanion(
+      clientActionId: Value(clientActionId),
+      adminId: Value(adminId),
+      type: Value(type),
+      warehouseId: warehouseId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(warehouseId),
+      occurredAt: Value(occurredAt),
+      syncedAt: syncedAt == null && nullToAbsent
+          ? const Value.absent()
+          : Value(syncedAt),
+      lastError: lastError == null && nullToAbsent
+          ? const Value.absent()
+          : Value(lastError),
+    );
+  }
+
+  factory OutboxShiftEventData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return OutboxShiftEventData(
+      clientActionId: serializer.fromJson<String>(json['clientActionId']),
+      adminId: serializer.fromJson<int>(json['adminId']),
+      type: serializer.fromJson<String>(json['type']),
+      warehouseId: serializer.fromJson<int?>(json['warehouseId']),
+      occurredAt: serializer.fromJson<DateTime>(json['occurredAt']),
+      syncedAt: serializer.fromJson<DateTime?>(json['syncedAt']),
+      lastError: serializer.fromJson<String?>(json['lastError']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'clientActionId': serializer.toJson<String>(clientActionId),
+      'adminId': serializer.toJson<int>(adminId),
+      'type': serializer.toJson<String>(type),
+      'warehouseId': serializer.toJson<int?>(warehouseId),
+      'occurredAt': serializer.toJson<DateTime>(occurredAt),
+      'syncedAt': serializer.toJson<DateTime?>(syncedAt),
+      'lastError': serializer.toJson<String?>(lastError),
+    };
+  }
+
+  OutboxShiftEventData copyWith({
+    String? clientActionId,
+    int? adminId,
+    String? type,
+    Value<int?> warehouseId = const Value.absent(),
+    DateTime? occurredAt,
+    Value<DateTime?> syncedAt = const Value.absent(),
+    Value<String?> lastError = const Value.absent(),
+  }) => OutboxShiftEventData(
+    clientActionId: clientActionId ?? this.clientActionId,
+    adminId: adminId ?? this.adminId,
+    type: type ?? this.type,
+    warehouseId: warehouseId.present ? warehouseId.value : this.warehouseId,
+    occurredAt: occurredAt ?? this.occurredAt,
+    syncedAt: syncedAt.present ? syncedAt.value : this.syncedAt,
+    lastError: lastError.present ? lastError.value : this.lastError,
+  );
+  OutboxShiftEventData copyWithCompanion(OutboxShiftEventCompanion data) {
+    return OutboxShiftEventData(
+      clientActionId: data.clientActionId.present
+          ? data.clientActionId.value
+          : this.clientActionId,
+      adminId: data.adminId.present ? data.adminId.value : this.adminId,
+      type: data.type.present ? data.type.value : this.type,
+      warehouseId: data.warehouseId.present
+          ? data.warehouseId.value
+          : this.warehouseId,
+      occurredAt: data.occurredAt.present
+          ? data.occurredAt.value
+          : this.occurredAt,
+      syncedAt: data.syncedAt.present ? data.syncedAt.value : this.syncedAt,
+      lastError: data.lastError.present ? data.lastError.value : this.lastError,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('OutboxShiftEventData(')
+          ..write('clientActionId: $clientActionId, ')
+          ..write('adminId: $adminId, ')
+          ..write('type: $type, ')
+          ..write('warehouseId: $warehouseId, ')
+          ..write('occurredAt: $occurredAt, ')
+          ..write('syncedAt: $syncedAt, ')
+          ..write('lastError: $lastError')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    clientActionId,
+    adminId,
+    type,
+    warehouseId,
+    occurredAt,
+    syncedAt,
+    lastError,
+  );
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is OutboxShiftEventData &&
+          other.clientActionId == this.clientActionId &&
+          other.adminId == this.adminId &&
+          other.type == this.type &&
+          other.warehouseId == this.warehouseId &&
+          other.occurredAt == this.occurredAt &&
+          other.syncedAt == this.syncedAt &&
+          other.lastError == this.lastError);
+}
+
+class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
+  final Value<String> clientActionId;
+  final Value<int> adminId;
+  final Value<String> type;
+  final Value<int?> warehouseId;
+  final Value<DateTime> occurredAt;
+  final Value<DateTime?> syncedAt;
+  final Value<String?> lastError;
+  final Value<int> rowid;
+  const OutboxShiftEventCompanion({
+    this.clientActionId = const Value.absent(),
+    this.adminId = const Value.absent(),
+    this.type = const Value.absent(),
+    this.warehouseId = const Value.absent(),
+    this.occurredAt = const Value.absent(),
+    this.syncedAt = const Value.absent(),
+    this.lastError = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  OutboxShiftEventCompanion.insert({
+    required String clientActionId,
+    required int adminId,
+    required String type,
+    this.warehouseId = const Value.absent(),
+    required DateTime occurredAt,
+    this.syncedAt = const Value.absent(),
+    this.lastError = const Value.absent(),
+    this.rowid = const Value.absent(),
+  }) : clientActionId = Value(clientActionId),
+       adminId = Value(adminId),
+       type = Value(type),
+       occurredAt = Value(occurredAt);
+  static Insertable<OutboxShiftEventData> custom({
+    Expression<String>? clientActionId,
+    Expression<int>? adminId,
+    Expression<String>? type,
+    Expression<int>? warehouseId,
+    Expression<DateTime>? occurredAt,
+    Expression<DateTime>? syncedAt,
+    Expression<String>? lastError,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (clientActionId != null) 'client_action_id': clientActionId,
+      if (adminId != null) 'admin_id': adminId,
+      if (type != null) 'type': type,
+      if (warehouseId != null) 'warehouse_id': warehouseId,
+      if (occurredAt != null) 'occurred_at': occurredAt,
+      if (syncedAt != null) 'synced_at': syncedAt,
+      if (lastError != null) 'last_error': lastError,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  OutboxShiftEventCompanion copyWith({
+    Value<String>? clientActionId,
+    Value<int>? adminId,
+    Value<String>? type,
+    Value<int?>? warehouseId,
+    Value<DateTime>? occurredAt,
+    Value<DateTime?>? syncedAt,
+    Value<String?>? lastError,
+    Value<int>? rowid,
+  }) {
+    return OutboxShiftEventCompanion(
+      clientActionId: clientActionId ?? this.clientActionId,
+      adminId: adminId ?? this.adminId,
+      type: type ?? this.type,
+      warehouseId: warehouseId ?? this.warehouseId,
+      occurredAt: occurredAt ?? this.occurredAt,
+      syncedAt: syncedAt ?? this.syncedAt,
+      lastError: lastError ?? this.lastError,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (clientActionId.present) {
+      map['client_action_id'] = Variable<String>(clientActionId.value);
+    }
+    if (adminId.present) {
+      map['admin_id'] = Variable<int>(adminId.value);
+    }
+    if (type.present) {
+      map['type'] = Variable<String>(type.value);
+    }
+    if (warehouseId.present) {
+      map['warehouse_id'] = Variable<int>(warehouseId.value);
+    }
+    if (occurredAt.present) {
+      map['occurred_at'] = Variable<DateTime>(occurredAt.value);
+    }
+    if (syncedAt.present) {
+      map['synced_at'] = Variable<DateTime>(syncedAt.value);
+    }
+    if (lastError.present) {
+      map['last_error'] = Variable<String>(lastError.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('OutboxShiftEventCompanion(')
+          ..write('clientActionId: $clientActionId, ')
+          ..write('adminId: $adminId, ')
+          ..write('type: $type, ')
+          ..write('warehouseId: $warehouseId, ')
+          ..write('occurredAt: $occurredAt, ')
+          ..write('syncedAt: $syncedAt, ')
+          ..write('lastError: $lastError, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $LocalKvTable extends LocalKv with TableInfo<$LocalKvTable, LocalKvData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $LocalKvTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _keyMeta = const VerificationMeta('key');
+  @override
+  late final GeneratedColumn<String> key = GeneratedColumn<String>(
+    'key',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _valueMeta = const VerificationMeta('value');
+  @override
+  late final GeneratedColumn<String> value = GeneratedColumn<String>(
+    'value',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [key, value];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'local_kv';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<LocalKvData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('key')) {
+      context.handle(
+        _keyMeta,
+        key.isAcceptableOrUnknown(data['key']!, _keyMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_keyMeta);
+    }
+    if (data.containsKey('value')) {
+      context.handle(
+        _valueMeta,
+        value.isAcceptableOrUnknown(data['value']!, _valueMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_valueMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {key};
+  @override
+  LocalKvData map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return LocalKvData(
+      key: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}key'],
+      )!,
+      value: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}value'],
+      )!,
+    );
+  }
+
+  @override
+  $LocalKvTable createAlias(String alias) {
+    return $LocalKvTable(attachedDatabase, alias);
+  }
+}
+
+class LocalKvData extends DataClass implements Insertable<LocalKvData> {
+  final String key;
+  final String value;
+  const LocalKvData({required this.key, required this.value});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['key'] = Variable<String>(key);
+    map['value'] = Variable<String>(value);
+    return map;
+  }
+
+  LocalKvCompanion toCompanion(bool nullToAbsent) {
+    return LocalKvCompanion(key: Value(key), value: Value(value));
+  }
+
+  factory LocalKvData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return LocalKvData(
+      key: serializer.fromJson<String>(json['key']),
+      value: serializer.fromJson<String>(json['value']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'key': serializer.toJson<String>(key),
+      'value': serializer.toJson<String>(value),
+    };
+  }
+
+  LocalKvData copyWith({String? key, String? value}) =>
+      LocalKvData(key: key ?? this.key, value: value ?? this.value);
+  LocalKvData copyWithCompanion(LocalKvCompanion data) {
+    return LocalKvData(
+      key: data.key.present ? data.key.value : this.key,
+      value: data.value.present ? data.value.value : this.value,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalKvData(')
+          ..write('key: $key, ')
+          ..write('value: $value')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(key, value);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is LocalKvData &&
+          other.key == this.key &&
+          other.value == this.value);
+}
+
+class LocalKvCompanion extends UpdateCompanion<LocalKvData> {
+  final Value<String> key;
+  final Value<String> value;
+  final Value<int> rowid;
+  const LocalKvCompanion({
+    this.key = const Value.absent(),
+    this.value = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  LocalKvCompanion.insert({
+    required String key,
+    required String value,
+    this.rowid = const Value.absent(),
+  }) : key = Value(key),
+       value = Value(value);
+  static Insertable<LocalKvData> custom({
+    Expression<String>? key,
+    Expression<String>? value,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (key != null) 'key': key,
+      if (value != null) 'value': value,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  LocalKvCompanion copyWith({
+    Value<String>? key,
+    Value<String>? value,
+    Value<int>? rowid,
+  }) {
+    return LocalKvCompanion(
+      key: key ?? this.key,
+      value: value ?? this.value,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (key.present) {
+      map['key'] = Variable<String>(key.value);
+    }
+    if (value.present) {
+      map['value'] = Variable<String>(value.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('LocalKvCompanion(')
+          ..write('key: $key, ')
+          ..write('value: $value, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
@@ -1885,6 +2684,10 @@ abstract class _$AppDatabase extends GeneratedDatabase {
   late final $OutboxSaleTable outboxSale = $OutboxSaleTable(this);
   late final $OutboxRevisionItemTable outboxRevisionItem =
       $OutboxRevisionItemTable(this);
+  late final $OutboxShiftEventTable outboxShiftEvent = $OutboxShiftEventTable(
+    this,
+  );
+  late final $LocalKvTable localKv = $LocalKvTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -1894,6 +2697,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     warehouseStockCache,
     outboxSale,
     outboxRevisionItem,
+    outboxShiftEvent,
+    localKv,
   ];
 }
 
@@ -2438,6 +3243,8 @@ typedef $$OutboxSaleTableCreateCompanionBuilder = OutboxSaleCompanion Function({
   Value<DateTime?> syncedAt,
   Value<int?> orderId,
   Value<bool> needsAttention,
+  Value<int?> adminId,
+  Value<String?> lastError,
   Value<int> rowid,
 });
 typedef $$OutboxSaleTableUpdateCompanionBuilder = OutboxSaleCompanion Function({
@@ -2447,6 +3254,8 @@ typedef $$OutboxSaleTableUpdateCompanionBuilder = OutboxSaleCompanion Function({
   Value<DateTime?> syncedAt,
   Value<int?> orderId,
   Value<bool> needsAttention,
+  Value<int?> adminId,
+  Value<String?> lastError,
   Value<int> rowid,
 });
 
@@ -2486,6 +3295,16 @@ class $$OutboxSaleTableFilterComposer
 
   ColumnFilters<bool> get needsAttention => $composableBuilder(
     column: $table.needsAttention,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get adminId => $composableBuilder(
+    column: $table.adminId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastError => $composableBuilder(
+    column: $table.lastError,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -2528,6 +3347,16 @@ class $$OutboxSaleTableOrderingComposer
     column: $table.needsAttention,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<int> get adminId => $composableBuilder(
+    column: $table.adminId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastError => $composableBuilder(
+    column: $table.lastError,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$OutboxSaleTableAnnotationComposer
@@ -2562,6 +3391,12 @@ class $$OutboxSaleTableAnnotationComposer
     column: $table.needsAttention,
     builder: (column) => column,
   );
+
+  GeneratedColumn<int> get adminId =>
+      $composableBuilder(column: $table.adminId, builder: (column) => column);
+
+  GeneratedColumn<String> get lastError =>
+      $composableBuilder(column: $table.lastError, builder: (column) => column);
 }
 
 class $$OutboxSaleTableTableManager
@@ -2601,6 +3436,8 @@ class $$OutboxSaleTableTableManager
                 Value<DateTime?> syncedAt = const Value.absent(),
                 Value<int?> orderId = const Value.absent(),
                 Value<bool> needsAttention = const Value.absent(),
+                Value<int?> adminId = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => OutboxSaleCompanion(
                 clientActionId: clientActionId,
@@ -2609,6 +3446,8 @@ class $$OutboxSaleTableTableManager
                 syncedAt: syncedAt,
                 orderId: orderId,
                 needsAttention: needsAttention,
+                adminId: adminId,
+                lastError: lastError,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -2619,6 +3458,8 @@ class $$OutboxSaleTableTableManager
                 Value<DateTime?> syncedAt = const Value.absent(),
                 Value<int?> orderId = const Value.absent(),
                 Value<bool> needsAttention = const Value.absent(),
+                Value<int?> adminId = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => OutboxSaleCompanion.insert(
                 clientActionId: clientActionId,
@@ -2627,6 +3468,8 @@ class $$OutboxSaleTableTableManager
                 syncedAt: syncedAt,
                 orderId: orderId,
                 needsAttention: needsAttention,
+                adminId: adminId,
+                lastError: lastError,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0
@@ -2914,6 +3757,408 @@ typedef $$OutboxRevisionItemTableProcessedTableManager =
       OutboxRevisionItemData,
       PrefetchHooks Function()
     >;
+typedef $$OutboxShiftEventTableCreateCompanionBuilder =
+    OutboxShiftEventCompanion Function({
+      required String clientActionId,
+      required int adminId,
+      required String type,
+      Value<int?> warehouseId,
+      required DateTime occurredAt,
+      Value<DateTime?> syncedAt,
+      Value<String?> lastError,
+      Value<int> rowid,
+    });
+typedef $$OutboxShiftEventTableUpdateCompanionBuilder =
+    OutboxShiftEventCompanion Function({
+      Value<String> clientActionId,
+      Value<int> adminId,
+      Value<String> type,
+      Value<int?> warehouseId,
+      Value<DateTime> occurredAt,
+      Value<DateTime?> syncedAt,
+      Value<String?> lastError,
+      Value<int> rowid,
+    });
+
+class $$OutboxShiftEventTableFilterComposer
+    extends Composer<_$AppDatabase, $OutboxShiftEventTable> {
+  $$OutboxShiftEventTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get clientActionId => $composableBuilder(
+    column: $table.clientActionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get adminId => $composableBuilder(
+    column: $table.adminId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get type => $composableBuilder(
+    column: $table.type,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get warehouseId => $composableBuilder(
+    column: $table.warehouseId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<DateTime> get occurredAt => $composableBuilder(
+    column: $table.occurredAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<DateTime> get syncedAt => $composableBuilder(
+    column: $table.syncedAt,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get lastError => $composableBuilder(
+    column: $table.lastError,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$OutboxShiftEventTableOrderingComposer
+    extends Composer<_$AppDatabase, $OutboxShiftEventTable> {
+  $$OutboxShiftEventTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get clientActionId => $composableBuilder(
+    column: $table.clientActionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get adminId => $composableBuilder(
+    column: $table.adminId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get type => $composableBuilder(
+    column: $table.type,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get warehouseId => $composableBuilder(
+    column: $table.warehouseId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<DateTime> get occurredAt => $composableBuilder(
+    column: $table.occurredAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<DateTime> get syncedAt => $composableBuilder(
+    column: $table.syncedAt,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get lastError => $composableBuilder(
+    column: $table.lastError,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$OutboxShiftEventTableAnnotationComposer
+    extends Composer<_$AppDatabase, $OutboxShiftEventTable> {
+  $$OutboxShiftEventTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get clientActionId => $composableBuilder(
+    column: $table.clientActionId,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get adminId =>
+      $composableBuilder(column: $table.adminId, builder: (column) => column);
+
+  GeneratedColumn<String> get type =>
+      $composableBuilder(column: $table.type, builder: (column) => column);
+
+  GeneratedColumn<int> get warehouseId => $composableBuilder(
+    column: $table.warehouseId,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<DateTime> get occurredAt => $composableBuilder(
+    column: $table.occurredAt,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<DateTime> get syncedAt =>
+      $composableBuilder(column: $table.syncedAt, builder: (column) => column);
+
+  GeneratedColumn<String> get lastError =>
+      $composableBuilder(column: $table.lastError, builder: (column) => column);
+}
+
+class $$OutboxShiftEventTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $OutboxShiftEventTable,
+          OutboxShiftEventData,
+          $$OutboxShiftEventTableFilterComposer,
+          $$OutboxShiftEventTableOrderingComposer,
+          $$OutboxShiftEventTableAnnotationComposer,
+          $$OutboxShiftEventTableCreateCompanionBuilder,
+          $$OutboxShiftEventTableUpdateCompanionBuilder,
+          (
+            OutboxShiftEventData,
+            BaseReferences<
+              _$AppDatabase,
+              $OutboxShiftEventTable,
+              OutboxShiftEventData
+            >,
+          ),
+          OutboxShiftEventData,
+          PrefetchHooks Function()
+        > {
+  $$OutboxShiftEventTableTableManager(
+    _$AppDatabase db,
+    $OutboxShiftEventTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$OutboxShiftEventTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$OutboxShiftEventTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$OutboxShiftEventTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback:
+              ({
+                Value<String> clientActionId = const Value.absent(),
+                Value<int> adminId = const Value.absent(),
+                Value<String> type = const Value.absent(),
+                Value<int?> warehouseId = const Value.absent(),
+                Value<DateTime> occurredAt = const Value.absent(),
+                Value<DateTime?> syncedAt = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => OutboxShiftEventCompanion(
+                clientActionId: clientActionId,
+                adminId: adminId,
+                type: type,
+                warehouseId: warehouseId,
+                occurredAt: occurredAt,
+                syncedAt: syncedAt,
+                lastError: lastError,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String clientActionId,
+                required int adminId,
+                required String type,
+                Value<int?> warehouseId = const Value.absent(),
+                required DateTime occurredAt,
+                Value<DateTime?> syncedAt = const Value.absent(),
+                Value<String?> lastError = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => OutboxShiftEventCompanion.insert(
+                clientActionId: clientActionId,
+                adminId: adminId,
+                type: type,
+                warehouseId: warehouseId,
+                occurredAt: occurredAt,
+                syncedAt: syncedAt,
+                lastError: lastError,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$OutboxShiftEventTable, OutboxShiftEventData>(
+                    table,
+                  ),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $OutboxShiftEventTable,
+                    OutboxShiftEventData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$OutboxShiftEventTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $OutboxShiftEventTable,
+      OutboxShiftEventData,
+      $$OutboxShiftEventTableFilterComposer,
+      $$OutboxShiftEventTableOrderingComposer,
+      $$OutboxShiftEventTableAnnotationComposer,
+      $$OutboxShiftEventTableCreateCompanionBuilder,
+      $$OutboxShiftEventTableUpdateCompanionBuilder,
+      (
+        OutboxShiftEventData,
+        BaseReferences<
+          _$AppDatabase,
+          $OutboxShiftEventTable,
+          OutboxShiftEventData
+        >,
+      ),
+      OutboxShiftEventData,
+      PrefetchHooks Function()
+    >;
+typedef $$LocalKvTableCreateCompanionBuilder = LocalKvCompanion Function({
+  required String key,
+  required String value,
+  Value<int> rowid,
+});
+typedef $$LocalKvTableUpdateCompanionBuilder = LocalKvCompanion Function({
+  Value<String> key,
+  Value<String> value,
+  Value<int> rowid,
+});
+
+class $$LocalKvTableFilterComposer
+    extends Composer<_$AppDatabase, $LocalKvTable> {
+  $$LocalKvTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get key => $composableBuilder(
+    column: $table.key,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$LocalKvTableOrderingComposer
+    extends Composer<_$AppDatabase, $LocalKvTable> {
+  $$LocalKvTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get key => $composableBuilder(
+    column: $table.key,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$LocalKvTableAnnotationComposer
+    extends Composer<_$AppDatabase, $LocalKvTable> {
+  $$LocalKvTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get key =>
+      $composableBuilder(column: $table.key, builder: (column) => column);
+
+  GeneratedColumn<String> get value =>
+      $composableBuilder(column: $table.value, builder: (column) => column);
+}
+
+class $$LocalKvTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $LocalKvTable,
+          LocalKvData,
+          $$LocalKvTableFilterComposer,
+          $$LocalKvTableOrderingComposer,
+          $$LocalKvTableAnnotationComposer,
+          $$LocalKvTableCreateCompanionBuilder,
+          $$LocalKvTableUpdateCompanionBuilder,
+          (
+            LocalKvData,
+            BaseReferences<_$AppDatabase, $LocalKvTable, LocalKvData>,
+          ),
+          LocalKvData,
+          PrefetchHooks Function()
+        > {
+  $$LocalKvTableTableManager(_$AppDatabase db, $LocalKvTable table)
+    : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$LocalKvTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$LocalKvTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$LocalKvTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<String> key = const Value.absent(),
+            Value<String> value = const Value.absent(),
+            Value<int> rowid = const Value.absent(),
+          }) => LocalKvCompanion(key: key, value: value, rowid: rowid),
+          createCompanionCallback: ({
+            required String key,
+            required String value,
+            Value<int> rowid = const Value.absent(),
+          }) => LocalKvCompanion.insert(key: key, value: value, rowid: rowid),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$LocalKvTable, LocalKvData>(table),
+                  BaseReferences<_$AppDatabase, $LocalKvTable, LocalKvData>(
+                    db,
+                    table,
+                    e,
+                  ),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$LocalKvTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $LocalKvTable,
+      LocalKvData,
+      $$LocalKvTableFilterComposer,
+      $$LocalKvTableOrderingComposer,
+      $$LocalKvTableAnnotationComposer,
+      $$LocalKvTableCreateCompanionBuilder,
+      $$LocalKvTableUpdateCompanionBuilder,
+      (LocalKvData, BaseReferences<_$AppDatabase, $LocalKvTable, LocalKvData>),
+      LocalKvData,
+      PrefetchHooks Function()
+    >;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -2926,4 +4171,8 @@ class $AppDatabaseManager {
       $$OutboxSaleTableTableManager(_db, _db.outboxSale);
   $$OutboxRevisionItemTableTableManager get outboxRevisionItem =>
       $$OutboxRevisionItemTableTableManager(_db, _db.outboxRevisionItem);
+  $$OutboxShiftEventTableTableManager get outboxShiftEvent =>
+      $$OutboxShiftEventTableTableManager(_db, _db.outboxShiftEvent);
+  $$LocalKvTableTableManager get localKv =>
+      $$LocalKvTableTableManager(_db, _db.localKv);
 }

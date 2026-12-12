@@ -66,6 +66,20 @@ class PosProduct {
         .toList();
   }
 
+  /// Same product with a different stock picture (warehouse-specific /
+  /// minus not-yet-synced sales).
+  PosProduct withStock(int stock, dynamic variation) => PosProduct(
+        id: id,
+        name: name,
+        code: code,
+        thumbnail: thumbnail,
+        unitPrice: unitPrice,
+        currentStock: stock,
+        tax: tax,
+        taxModel: taxModel,
+        variation: variation,
+      );
+
   bool get hasVariants {
     final raw = variation;
     if (raw is List) return raw.isNotEmpty;
@@ -256,6 +270,71 @@ class PosRepository {
   /// what's already in `ProductCache` — that cache is only ever populated
   /// from the already-filtered offline-catalog endpoint (Task 14), so this
   /// method trusts it as-is.
+  /// Stock as the cashier should see it:
+  /// - for the shift's warehouse ([warehouseId]) from the warehouse cache,
+  ///   when that product is in it (otherwise the value as given);
+  /// - minus sales made offline that the server doesn't know about yet.
+  Future<List<PosProduct>> adjustStock(List<PosProduct> products, {int? warehouseId}) async {
+    final db = _db;
+    if (db == null || products.isEmpty) return products;
+    final ids = products.map((p) => p.id).toList();
+
+    final warehouseQty = <int, Map<String, int>>{};
+    if (warehouseId != null) {
+      final rows = await (db.select(db.warehouseStockCache)
+            ..where((t) => t.warehouseId.equals(warehouseId) & t.productId.isIn(ids)))
+          .get();
+      for (final r in rows) {
+        warehouseQty.putIfAbsent(r.productId, () => {})[r.variant] = r.systemQty;
+      }
+    }
+
+    final sold = <int, Map<String, int>>{};
+    final pending = await (db.select(db.outboxSale)..where((t) => t.syncedAt.isNull())).get();
+    for (final row in pending) {
+      try {
+        final items = (((jsonDecode(row.payloadJson) as Map)['cart'] as Map)['items'] as List).cast<Map>();
+        for (final item in items) {
+          final pid = (item['product_id'] as num).toInt();
+          final variant = item['variant']?.toString() ?? '';
+          final byVariant = sold.putIfAbsent(pid, () => {});
+          byVariant[variant] = (byVariant[variant] ?? 0) + (item['quantity'] as num).toInt();
+        }
+      } catch (_) {}
+    }
+    if (warehouseQty.isEmpty && sold.isEmpty) return products;
+
+    return products.map((p) {
+      final perVariant = warehouseQty[p.id];
+      final soldVariants = sold[p.id] ?? const <String, int>{};
+      final soldTotal = soldVariants.values.fold<int>(0, (s, q) => s + q);
+      var stock = perVariant == null ? p.currentStock : perVariant.values.fold<int>(0, (s, q) => s + q);
+      stock -= soldTotal;
+
+      var variation = p.variation;
+      final raw = variation is String && variation.isNotEmpty ? _tryJson(variation) : variation;
+      if (raw is List && raw.isNotEmpty) {
+        variation = [
+          for (final v in raw.whereType<Map>())
+            {
+              ...v.cast<String, dynamic>(),
+              'qty': (perVariant?[v['type']?.toString() ?? ''] ?? (v['qty'] as num?)?.toInt() ?? 0) -
+                  (soldVariants[v['type']?.toString() ?? ''] ?? 0),
+            },
+        ];
+      }
+      return p.withStock(stock, variation);
+    }).toList();
+  }
+
+  static dynamic _tryJson(String s) {
+    try {
+      return jsonDecode(s);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<List<PosProduct>> searchProductOffline(String query) async {
     final db = _db!;
     final exactMatches = await (db.select(db.productCache)
@@ -315,13 +394,29 @@ class PosRepository {
   /// with a fresh idempotency key. Does not touch `ProductCache.currentStock`
   /// — the cache's displayed stock is informational only until a real sync
   /// reconciles it.
-  Future<void> placeOrderOffline(Map<String, dynamic> cart, {double? paidAmount}) async {
+  Future<void> placeOrderOffline(
+    Map<String, dynamic> cart, {
+    double? paidAmount,
+    int? adminId,
+    String paymentMethod = 'cash_on_delivery',
+    double? cashAmount,
+    double? cardAmount,
+    double changeAmount = 0,
+  }) async {
     final db = _db!;
     await db.into(db.outboxSale).insert(
           OutboxSaleCompanion.insert(
             clientActionId: const Uuid().v4(),
-            payloadJson: jsonEncode({'cart': cart, 'paid_amount': paidAmount}),
+            payloadJson: jsonEncode({
+              'cart': cart,
+              'paid_amount': paidAmount,
+              'payment_method': paymentMethod,
+              'cash_amount': cashAmount,
+              'card_amount': cardAmount,
+              'change_amount': changeAmount,
+            }),
             createdAt: DateTime.now(),
+            adminId: Value(adminId),
           ),
         );
   }

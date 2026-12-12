@@ -14,9 +14,14 @@ class LoginResult {
     this.name,
     this.image,
     this.warehouseIds,
+    this.error,
   });
 
   final bool success;
+
+  /// Human-readable reason for a failure, when it's not just "wrong PIN /
+  /// password" (e.g. offline and no cached credentials for this admin).
+  final String? error;
 
   /// Warehouses this admin is pinned to (`admin.warehouse_ids`); empty means
   /// unrestricted. Null on the offline-fallback path. Drives the shift-start
@@ -72,6 +77,8 @@ class AuthRepository {
         password: password,
         permissions: permissions,
         refreshToken: data['refresh_token'] as String,
+        name: admin['name'] as String?,
+        warehouseIds: _warehouseIds(admin),
       );
 
       return LoginResult(
@@ -95,16 +102,29 @@ class AuthRepository {
         return const LoginResult(success: false, offline: true);
       }
       final permissions = await _credentialStore.cachedPermissions();
-      return LoginResult(success: true, permissions: permissions, offline: true);
+      final adminId = await _credentialStore.activeAdminId();
+      final profile = adminId == null ? null : await _credentialStore.adminProfile(adminId);
+      return LoginResult(
+        success: true,
+        permissions: permissions,
+        offline: true,
+        adminId: adminId,
+        name: profile?.name,
+        warehouseIds: profile?.warehouseIds,
+      );
     }
   }
 
   /// Re-authenticates a different admin on this shared terminal without
   /// touching whoever was previously logged in - no prior session is
   /// revoked, matching the "several admins active at once, switch by PIN"
-  /// requirement. No offline fallback: a PIN login always needs the
-  /// network, same as the backend-only `/admin/auth/pin-login` call it
-  /// wraps.
+  /// requirement.
+  ///
+  /// Offline fallback: if the server can't be reached, the PIN is checked
+  /// against the hash saved at this admin's last online PIN login on this
+  /// terminal, and their cached session is re-activated - the terminal keeps
+  /// selling, and the API client refreshes with their token once the server
+  /// is back.
   Future<LoginResult> pinLogin(int adminId, String pin) async {
     try {
       final response = await _dio.post<Map<String, dynamic>>(
@@ -119,6 +139,9 @@ class AuthRepository {
         adminId: admin['id'] as int,
         permissions: permissions,
         refreshToken: data['refresh_token'] as String,
+        pin: pin,
+        name: admin['name'] as String?,
+        warehouseIds: _warehouseIds(admin),
       );
 
       return LoginResult(
@@ -130,9 +153,33 @@ class AuthRepository {
         image: admin['image'] as String?,
         warehouseIds: _warehouseIds(admin),
       );
-    } on DioException {
-      return const LoginResult(success: false);
+    } on DioException catch (error) {
+      if (!_connectivityFailureTypes.contains(error.type)) return const LoginResult(success: false);
+      return _offlinePinLogin(adminId, pin);
     }
+  }
+
+  Future<LoginResult> _offlinePinLogin(int adminId, String pin) async {
+    if (!await _credentialStore.hasOfflinePin(adminId)) {
+      return const LoginResult(
+        success: false,
+        offline: true,
+        error: 'Нет связи с сервером. Офлайн-вход по PIN станет доступен после первого входа этого сотрудника с интернетом.',
+      );
+    }
+    if (!await _credentialStore.verifyPinOffline(adminId, pin)) {
+      return const LoginResult(success: false, offline: true);
+    }
+    await _credentialStore.activateCachedSession(adminId);
+    final profile = await _credentialStore.adminProfile(adminId);
+    return LoginResult(
+      success: true,
+      offline: true,
+      adminId: adminId,
+      name: profile?.name,
+      permissions: profile?.permissions ?? const [],
+      warehouseIds: profile?.warehouseIds ?? const [],
+    );
   }
 
   Future<void> logout() async {

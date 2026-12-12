@@ -117,7 +117,7 @@ class _PinEntryScreenState extends State<PinEntryScreen> {
     } else {
       setState(() {
         _loading = false;
-        _error = 'Неверный PIN';
+        _error = result.error ?? (result.offline ? 'Неверный PIN (проверено офлайн)' : 'Неверный PIN');
         _pin = '';
       });
       _focusNode.requestFocus();

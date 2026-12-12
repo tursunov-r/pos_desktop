@@ -9,6 +9,7 @@ class ShiftStatus {
     required this.open,
     this.startedAt,
     this.warehouseName,
+    this.warehouseId,
     this.todayWage = 0,
     this.commissionAmount = 0,
     this.todaySales = 0,
@@ -20,6 +21,9 @@ class ShiftStatus {
   /// UTC start of the open shift (server sends naive UTC `YYYY-MM-DD HH:MM:SS`).
   final DateTime? startedAt;
   final String? warehouseName;
+
+  /// Warehouse of the open shift - its stock is what the POS shows.
+  final int? warehouseId;
   final double todayWage;
   final double commissionAmount;
   final double todaySales;
@@ -29,6 +33,29 @@ class ShiftStatus {
   double get earnedToday => todayWage + commissionAmount;
 
   static const closed = ShiftStatus(open: false);
+
+  /// Local snapshot (LocalStore) - same field names as `/status`.
+  Map<String, dynamic> toSnapshot({int? warehouseId}) => {
+        'open': open,
+        'started_at': startedAt?.toUtc().toIso8601String(),
+        'warehouse_id': warehouseId ?? this.warehouseId,
+        'warehouse_name': warehouseName,
+        'today_wage': todayWage,
+        'commission_amount': commissionAmount,
+        'today_sales': todaySales,
+        'applicable_percent': applicablePercent,
+      };
+
+  factory ShiftStatus.fromSnapshot(Map<String, dynamic> json) => ShiftStatus(
+        open: json['open'] == true,
+        startedAt: DateTime.tryParse(json['started_at']?.toString() ?? ''),
+        warehouseName: json['warehouse_name'] as String?,
+        warehouseId: (json['warehouse_id'] as num?)?.toInt(),
+        todayWage: _num(json['today_wage']),
+        commissionAmount: _num(json['commission_amount']),
+        todaySales: _num(json['today_sales']),
+        applicablePercent: _num(json['applicable_percent']),
+      );
 
   factory ShiftStatus.fromJson(Map<String, dynamic> json) {
     final shift = json['shift'] as Map<String, dynamic>?;
@@ -44,6 +71,7 @@ class ShiftStatus {
       open: json['open'] == true,
       startedAt: startedAt,
       warehouseName: shift?['warehouse_name'] as String?,
+      warehouseId: (shift?['warehouse_id'] as num?)?.toInt(),
       todayWage: _num(json['today_wage']),
       commissionAmount: _num(json['commission_amount']),
       todaySales: _num(json['today_sales']),
@@ -138,5 +166,6 @@ String apiErrorMessage(Object error, String fallback) {
       if (message is String && message.isNotEmpty) return message;
     }
   } catch (_) {}
+  if (error is StateError) return error.message;
   return fallback;
 }

@@ -2,21 +2,65 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../core/connectivity/connectivity_service.dart';
 import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
 import '../catalog/catalog_sync_service.dart';
 
-/// Drains the offline outbox tables (`OutboxSale`, `OutboxRevisionItem`)
-/// back to the server once connectivity returns, then refreshes the local
-/// catalog caches so stock/price reflect what just synced.
+enum SyncPhase { idle, syncing, offline, error }
+
+@immutable
+class SyncState {
+  const SyncState({this.phase = SyncPhase.idle, this.lastSuccessAt, this.lastError});
+
+  final SyncPhase phase;
+  final DateTime? lastSuccessAt;
+  final String? lastError;
+
+  SyncState copyWith({SyncPhase? phase, DateTime? lastSuccessAt, String? lastError, bool clearError = false}) =>
+      SyncState(
+        phase: phase ?? this.phase,
+        lastSuccessAt: lastSuccessAt ?? this.lastSuccessAt,
+        lastError: clearError ? null : (lastError ?? this.lastError),
+      );
+}
+
+/// One not-yet-synced action, for the sync status dialog.
+class PendingItem {
+  const PendingItem({required this.kind, required this.title, required this.at, this.adminId, this.error});
+
+  /// 'shift' | 'sale' | 'revision'
+  final String kind;
+  final String title;
+  final DateTime at;
+  final int? adminId;
+  final String? error;
+}
+
+/// Local-first sync. Everything done while the server is unreachable is
+/// written to the local database first (`OutboxShiftEvent`, `OutboxSale`,
+/// `OutboxRevisionItem`) and stays there - across app restarts - until the
+/// server has accepted it; only then is it removed.
+///
+/// Replay order matters: per admin, shift events and sales are sent in the
+/// order they happened (start shift -> its sales -> end shift), because the
+/// server attributes a sale to the warehouse of the admin's shift that is
+/// open at that moment. Each admin's actions are sent with their own
+/// session ([ApiClient.requestAs]).
+///
+/// Triggers: the server becoming reachable again, a periodic retry while
+/// anything is pending, and [syncNow] (sync button, before ending a shift,
+/// right after an offline sale).
 class SyncEngine {
   SyncEngine({
     required ConnectivityService connectivityService,
     required ApiClient apiClient,
     required AppDatabase db,
     required CatalogSyncService catalogSyncService,
+    this.retryInterval = const Duration(seconds: 30),
   })  : _connectivityService = connectivityService,
         _apiClient = apiClient,
         _db = db,
@@ -26,16 +70,30 @@ class SyncEngine {
   final ApiClient _apiClient;
   final AppDatabase _db;
   final CatalogSyncService _catalogSyncService;
+  final Duration retryInterval;
 
   StreamSubscription<bool>? _subscription;
-  bool _draining = false;
+  Timer? _retryTimer;
+  Future<void>? _running;
+  Future<void>? _catalogRunning;
+  DateTime? _lastCatalogAt;
+  Timer? _catalogSoon;
 
-  /// Total unsynced rows across both outbox tables.
+  /// Warehouse of the logged-in admin's open shift: its stock cache is kept
+  /// fresh (after every sync, after sales, every few minutes).
+  int? activeWarehouseId;
+
+  static const _catalogMaxAge = Duration(minutes: 5);
+
+  final ValueNotifier<SyncState> state = ValueNotifier(const SyncState());
+
+  /// Total not-yet-synced actions across all outbox tables.
   ///
   /// Cached as a single stream instance (not rebuilt per access) so widgets
   /// like `StreamBuilder` see a stable stream identity across rebuilds and
   /// don't tear down/re-subscribe the underlying drift watch query.
-  late final Stream<int> pendingCount = _combineCounts(_unsyncedSalesCount(), _unsyncedRevisionItemsCount());
+  late final Stream<int> pendingCount =
+      _combineCounts([_unsyncedSalesCount(), _unsyncedRevisionItemsCount(), _unsyncedShiftEventsCount()]);
 
   /// Synced sales that the server flagged as having gone stock-negative.
   late final Stream<int> needsAttentionCount =
@@ -44,92 +102,351 @@ class SyncEngine {
           .map((rows) => rows.length);
 
   Future<void> start() async {
-    _subscription = _connectivityService.onlineStream.listen((online) {
-      if (online) unawaited(_drain());
+    _subscription ??= _connectivityService.onlineStream.listen((online) {
+      if (online) {
+        unawaited(_drain());
+      } else {
+        state.value = state.value.copyWith(phase: SyncPhase.offline);
+      }
+    });
+    _retryTimer ??= Timer.periodic(retryInterval, (_) async {
+      if (await _pendingTotal() > 0) {
+        unawaited(syncNow());
+      } else if (_lastCatalogAt == null || DateTime.now().difference(_lastCatalogAt!) > _catalogMaxAge) {
+        if (await _connectivityService.isOnlineNow()) unawaited(refreshCatalog());
+      }
     });
     // connectivity_plus's onConnectivityChanged never emits an initial value
     // on subscribe, so a device that's already online when start() runs
-    // (the common "logged in online" path) would otherwise never see an
-    // offline→online *transition* and would never seed its catalog caches
-    // or drain a leftover outbox from a previous session. Check once here
-    // and drain eagerly if already online; _draining guards against this
-    // racing a stream event that fires immediately after.
+    // would otherwise never drain a leftover outbox from a previous session.
     if (await _connectivityService.isOnlineNow()) {
       unawaited(_drain());
+    } else {
+      state.value = state.value.copyWith(phase: SyncPhase.offline);
     }
   }
 
   Future<void> dispose() async {
+    _retryTimer?.cancel();
+    _catalogSoon?.cancel();
     await _subscription?.cancel();
   }
 
-  Future<void> _drain() async {
-    if (_draining) return;
-    _draining = true;
-    try {
-      await _drainSales();
-      final warehouseIds = await _drainRevisionItems();
+  /// Syncs right now if the server is reachable. True = nothing is left
+  /// pending afterwards.
+  Future<bool> syncNow() async {
+    if (await _connectivityService.isOnlineNow()) {
+      await _drain();
+    } else {
+      state.value = state.value.copyWith(phase: SyncPhase.offline);
+    }
+    return await _pendingTotal() == 0;
+  }
+
+  /// Re-downloads the offline product catalog and the active warehouse's
+  /// stock, so search shows current numbers (and still works offline).
+  Future<void> refreshCatalog({Set<int> extraWarehouses = const {}}) {
+    return _catalogRunning ??= () async {
       try {
         await _catalogSyncService.refreshProductCatalog();
-        for (final warehouseId in warehouseIds) {
-          await _catalogSyncService.refreshWarehouseCatalog(warehouseId);
+        for (final id in {?activeWarehouseId, ...extraWarehouses}) {
+          await _catalogSyncService.refreshWarehouseCatalog(id);
         }
+        _lastCatalogAt = DateTime.now();
       } catch (_) {
-        // Catalog refresh is best-effort: the outbox rows above are already
-        // confirmed synced, a transient refresh failure just means stale
-        // local catalog data until the next online transition retries it.
+        // Best-effort: stale cache until the next attempt.
       }
-    } finally {
-      _draining = false;
+    }()
+        .whenComplete(() => _catalogRunning = null);
+  }
+
+  /// After a sale: refresh the stock shortly (debounced, sales come in bursts).
+  void refreshCatalogSoon() {
+    _catalogSoon?.cancel();
+    _catalogSoon = Timer(const Duration(seconds: 5), () => unawaited(refreshCatalog()));
+  }
+
+  // ------------------------------------------------------------ queueing
+
+  /// Records a shift start/end that couldn't reach the server.
+  Future<void> enqueueShiftEvent({
+    required int adminId,
+    required String type,
+    int? warehouseId,
+    DateTime? occurredAt,
+  }) async {
+    await _db.into(_db.outboxShiftEvent).insert(
+          OutboxShiftEventCompanion.insert(
+            clientActionId: const Uuid().v4(),
+            adminId: adminId,
+            type: type,
+            warehouseId: Value(warehouseId),
+            occurredAt: occurredAt ?? DateTime.now(),
+          ),
+        );
+  }
+
+  Future<bool> hasPendingShiftEvents(int adminId) async {
+    final rows = await (_db.select(_db.outboxShiftEvent)
+          ..where((t) => t.adminId.equals(adminId) & t.syncedAt.isNull()))
+        .get();
+    return rows.isNotEmpty;
+  }
+
+  /// Unsynced shift events + sales of [adminId] (sales queued before admin
+  /// ids were recorded count for everyone).
+  Future<int> pendingFor(int adminId) async {
+    final shifts = await (_db.select(_db.outboxShiftEvent)
+          ..where((t) => t.adminId.equals(adminId) & t.syncedAt.isNull()))
+        .get();
+    final sales = await (_db.select(_db.outboxSale)
+          ..where((t) => t.syncedAt.isNull() & (t.adminId.equals(adminId) | t.adminId.isNull())))
+        .get();
+    return shifts.length + sales.length;
+  }
+
+  Future<List<PendingItem>> pendingItems() async {
+    final shifts = await (_db.select(_db.outboxShiftEvent)..where((t) => t.syncedAt.isNull())).get();
+    final sales = await (_db.select(_db.outboxSale)..where((t) => t.syncedAt.isNull())).get();
+    final revisions = await (_db.select(_db.outboxRevisionItem)..where((t) => t.syncedAt.isNull())).get();
+    final items = <PendingItem>[
+      for (final e in shifts)
+        PendingItem(
+          kind: 'shift',
+          title: e.type == 'start' ? 'Начало смены' : 'Завершение смены',
+          at: e.occurredAt,
+          adminId: e.adminId,
+          error: e.lastError,
+        ),
+      for (final s in sales) PendingItem(kind: 'sale', title: _saleTitle(s), at: s.createdAt, adminId: s.adminId, error: s.lastError),
+      for (final r in revisions) PendingItem(kind: 'revision', title: 'Ревизия: позиция', at: r.createdAt),
+    ]..sort((a, b) => a.at.compareTo(b.at));
+    return items;
+  }
+
+  String _saleTitle(OutboxSaleData row) {
+    try {
+      final payload = jsonDecode(row.payloadJson) as Map<String, dynamic>;
+      final items = ((payload['cart'] as Map)['items'] as List).cast<Map<String, dynamic>>();
+      final total = items.fold<double>(
+        0,
+        (s, i) => s + ((i['unit_price'] as num?)?.toDouble() ?? 0) * ((i['quantity'] as num?)?.toInt() ?? 0),
+      );
+      return 'Продажа: ${items.length} поз. на ${total.toStringAsFixed(total % 1 == 0 ? 0 : 2)} тг';
+    } catch (_) {
+      return 'Продажа';
     }
   }
 
-  Future<void> _drainSales() async {
-    final rows = await (_db.select(_db.outboxSale)
+  // ------------------------------------------------------------- drain
+
+  Future<void> _drain() {
+    return _running ??= _drainOnce().whenComplete(() => _running = null);
+  }
+
+  Future<void> _drainOnce() async {
+    state.value = state.value.copyWith(phase: SyncPhase.syncing);
+    final errors = <String>[];
+    var offline = false;
+    try {
+      offline = !await _drainTimeline(errors);
+      if (!offline) {
+        final warehouseIds = await _drainRevisionItems();
+        // Best-effort: the outbox rows above are already confirmed synced, a
+        // failed refresh just means stale local stock until the next one.
+        await refreshCatalog(extraWarehouses: warehouseIds);
+      }
+    } catch (e) {
+      errors.add(e.toString());
+    }
+    final pending = await _pendingTotal();
+    if (offline) {
+      state.value = state.value.copyWith(phase: SyncPhase.offline);
+    } else if (errors.isNotEmpty && pending > 0) {
+      state.value = state.value.copyWith(phase: SyncPhase.error, lastError: errors.first);
+    } else {
+      state.value = state.value.copyWith(phase: SyncPhase.idle, lastSuccessAt: DateTime.now(), clearError: true);
+    }
+  }
+
+  /// Shift events + sales, per admin, in the order they happened. Returns
+  /// false if the server turned out to be unreachable (stop, retry later).
+  Future<bool> _drainTimeline(List<String> errors) async {
+    final shifts = await (_db.select(_db.outboxShiftEvent)..where((t) => t.syncedAt.isNull())).get();
+    final sales = await (_db.select(_db.outboxSale)
           ..where((t) => t.syncedAt.isNull())
-          ..orderBy([(t) => OrderingTerm(expression: t.clientActionId)]))
+          ..orderBy([(t) => OrderingTerm(expression: t.createdAt), (t) => OrderingTerm(expression: t.clientActionId)]))
         .get();
-    if (rows.isEmpty) return;
+    if (shifts.isEmpty && sales.isEmpty) return true;
 
-    final actions = rows.map(_saleToSyncAction).toList();
+    final adminIds = <int?>{...shifts.map((e) => e.adminId), ...sales.map((s) => s.adminId)};
+    for (final adminId in adminIds) {
+      final timeline = <(DateTime, int, Object)>[
+        for (final e in shifts.where((e) => e.adminId == adminId))
+          (e.occurredAt, e.type == 'start' ? 0 : 2, e),
+        for (final s in sales.where((s) => s.adminId == adminId)) (s.createdAt, 1, s),
+      ]..sort((a, b) {
+          final byTime = a.$1.compareTo(b.$1);
+          return byTime != 0 ? byTime : a.$2.compareTo(b.$2);
+        });
 
+      final batch = <OutboxSaleData>[];
+      var stopAdmin = false;
+      for (final (_, _, entry) in timeline) {
+        if (entry is OutboxSaleData) {
+          batch.add(entry);
+          continue;
+        }
+        if (batch.isNotEmpty) {
+          final result = await _sendSales(adminId, batch, errors);
+          batch.clear();
+          if (result == null) return false;
+        }
+        final ok = await _sendShiftEvent(entry as OutboxShiftEventData, errors);
+        if (ok == null) return false;
+        if (!ok) {
+          // Don't send this admin's later actions out of order.
+          stopAdmin = true;
+          break;
+        }
+      }
+      if (!stopAdmin && batch.isNotEmpty) {
+        if (await _sendSales(adminId, batch, errors) == null) return false;
+      }
+    }
+    return true;
+  }
+
+  /// null = server unreachable; otherwise whether every sale was accepted.
+  Future<bool?> _sendSales(int? adminId, List<OutboxSaleData> rows, List<String> errors) async {
     List<dynamic> responseList;
     try {
-      final response = await _apiClient.post<List<dynamic>>(
+      final response = await _apiClient.requestAs<List<dynamic>>(
+        adminId,
+        'POST',
         '/admin/pos/sync-offline-sales',
-        data: {'actions': actions},
+        data: {'actions': rows.map(_saleToSyncAction).toList()},
       );
       responseList = response.data ?? const [];
-    } catch (_) {
-      // Network drop mid-sync: leave every row in this batch unsynced, the
-      // next online transition retries naturally.
-      return;
+    } catch (e) {
+      if (ApiClient.isConnectionFailure(e)) return null;
+      final message = _errorText(e, 'Сервер не принял офлайн-продажи');
+      errors.add(message);
+      await _markSalesError(rows, message);
+      return false;
     }
 
     final now = DateTime.now();
+    var allOk = true;
     await _db.batch((batch) {
       for (final entry in responseList.cast<Map<String, dynamic>>()) {
-        if (entry.containsKey('error')) continue;
+        final id = entry['client_action_id'] as String?;
+        if (id == null) continue;
+        if (entry.containsKey('error')) {
+          allOk = false;
+          errors.add('${entry['error']}');
+          batch.update(
+            _db.outboxSale,
+            OutboxSaleCompanion(lastError: Value('${entry['error']}')),
+            where: (t) => t.clientActionId.equals(id),
+          );
+          continue;
+        }
         final lines = (entry['lines'] as List? ?? const []).cast<Map<String, dynamic>>();
         final needsAttention = lines.any((line) {
           final resultingStock = line['resulting_stock'];
           return resultingStock != null && (resultingStock as num) < 0;
         });
+        if (needsAttention) {
+          // Kept (synced) for the "отрицательный остаток" banner.
+          batch.update(
+            _db.outboxSale,
+            OutboxSaleCompanion(
+              syncedAt: Value(now),
+              orderId: Value((entry['order_id'] as num?)?.toInt()),
+              needsAttention: const Value(true),
+              lastError: const Value(null),
+            ),
+            where: (t) => t.clientActionId.equals(id),
+          );
+        } else {
+          // Accepted by the server - drop it from the local cache.
+          batch.deleteWhere(_db.outboxSale, (t) => t.clientActionId.equals(id));
+        }
+      }
+    });
+    return allOk;
+  }
+
+  Future<void> _markSalesError(List<OutboxSaleData> rows, String message) async {
+    await _db.batch((batch) {
+      for (final row in rows) {
         batch.update(
           _db.outboxSale,
-          OutboxSaleCompanion(
-            syncedAt: Value(now),
-            orderId: Value(entry['order_id'] as int),
-            needsAttention: Value(needsAttention),
-          ),
-          where: (t) => t.clientActionId.equals(entry['client_action_id'] as String),
+          OutboxSaleCompanion(lastError: Value(message)),
+          where: (t) => t.clientActionId.equals(row.clientActionId),
         );
       }
     });
   }
 
-  // shortcut: offline cart capture (Task 16) never collects variant/discount/tax, so every
-  // synced line defaults them; upgrade once the offline POS screen tracks those fields.
+  /// null = server unreachable; true = applied (or already in that state on
+  /// the server); false = rejected.
+  Future<bool?> _sendShiftEvent(OutboxShiftEventData event, List<String> errors) async {
+    final isStart = event.type == 'start';
+    try {
+      await _apiClient.requestAs<dynamic>(
+        event.adminId,
+        'POST',
+        isStart ? '/admin/shifts/start' : '/admin/shifts/end',
+        data: {
+          if (isStart) 'warehouse_id': event.warehouseId,
+          'client_action_id': event.clientActionId,
+          // When it really happened - the backend should use this instead of
+          // the time the sync arrived (see docs, section 10).
+          'occurred_at': event.occurredAt.toUtc().toIso8601String(),
+        },
+      );
+    } catch (e) {
+      if (ApiClient.isConnectionFailure(e)) return null;
+      // Rejected - but maybe because it's already done (a retry after a lost
+      // response, or the shift was opened/closed elsewhere). The goal is the
+      // state, so check it.
+      try {
+        final status = await _apiClient.requestAs<Map<String, dynamic>>(event.adminId, 'GET', '/admin/shifts/status');
+        final open = status.data?['open'] == true;
+        if (open == isStart) {
+          await _deleteShiftEvent(event);
+          return true;
+        }
+      } catch (statusError) {
+        if (ApiClient.isConnectionFailure(statusError)) return null;
+      }
+      final message = _errorText(e, isStart ? 'Сервер не принял начало смены' : 'Сервер не принял завершение смены');
+      errors.add(message);
+      await (_db.update(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId)))
+          .write(OutboxShiftEventCompanion(lastError: Value(message)));
+      return false;
+    }
+    await _deleteShiftEvent(event);
+    return true;
+  }
+
+  Future<void> _deleteShiftEvent(OutboxShiftEventData event) =>
+      (_db.delete(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId))).go();
+
+  String _errorText(Object error, String fallback) {
+    try {
+      final data = (error as dynamic).response?.data;
+      if (data is Map) {
+        final message = data['message'] ?? data['detail'];
+        if (message is String && message.isNotEmpty) return message;
+      }
+    } catch (_) {}
+    if (error is StateError) return error.message;
+    return fallback;
+  }
+
   Map<String, dynamic> _saleToSyncAction(OutboxSaleData row) {
     final payload = jsonDecode(row.payloadJson) as Map<String, dynamic>;
     final cart = payload['cart'] as Map<String, dynamic>;
@@ -139,7 +456,7 @@ class SyncEngine {
       'items': items
           .map((item) => {
                 'product_id': item['product_id'],
-                'variant': null,
+                'variant': item['variant'],
                 'quantity': item['quantity'],
                 'price': item['unit_price'],
                 'discount': 0,
@@ -147,9 +464,13 @@ class SyncEngine {
                 'tax_model': 'exclude',
               })
           .toList(),
-      'payment_method': 'cash_on_delivery',
+      // Same fields as order-place; older queued rows (cash only) have none.
+      'payment_method': payload['payment_method'] ?? 'cash_on_delivery',
       'paid_amount': payload['paid_amount'],
-      'occurred_at': row.createdAt.toIso8601String(),
+      if (payload['cash_amount'] != null) 'cash_amount': payload['cash_amount'],
+      if (payload['card_amount'] != null) 'card_amount': payload['card_amount'],
+      if (payload['change_amount'] != null) 'change_amount': payload['change_amount'],
+      'occurred_at': row.createdAt.toUtc().toIso8601String(),
     };
   }
 
@@ -208,6 +529,13 @@ class SyncEngine {
     return groups.keys.map((key) => key.$1).toSet();
   }
 
+  Future<int> _pendingTotal() async {
+    final sales = await (_db.select(_db.outboxSale)..where((t) => t.syncedAt.isNull())).get();
+    final shifts = await (_db.select(_db.outboxShiftEvent)..where((t) => t.syncedAt.isNull())).get();
+    final revisions = await (_db.select(_db.outboxRevisionItem)..where((t) => t.syncedAt.isNull())).get();
+    return sales.length + shifts.length + revisions.length;
+  }
+
   Stream<int> _unsyncedSalesCount() =>
       (_db.select(_db.outboxSale)..where((t) => t.syncedAt.isNull())).watch().map((rows) => rows.length);
 
@@ -216,33 +544,30 @@ class SyncEngine {
           .watch()
           .map((rows) => rows.length);
 
-  /// No rxdart dependency in this project, so combine-latest is hand-rolled:
-  /// re-emits the sum whenever either source stream produces a new value,
-  /// once both have produced at least one.
-  Stream<int> _combineCounts(Stream<int> a, Stream<int> b) {
-    int? lastA;
-    int? lastB;
-    final controller = StreamController<int>.broadcast();
-    late StreamSubscription<int> subA;
-    late StreamSubscription<int> subB;
+  Stream<int> _unsyncedShiftEventsCount() =>
+      (_db.select(_db.outboxShiftEvent)..where((t) => t.syncedAt.isNull())).watch().map((rows) => rows.length);
 
-    void maybeEmit() {
-      if (lastA != null && lastB != null) controller.add(lastA! + lastB!);
-    }
+  /// No rxdart dependency in this project, so combine-latest is hand-rolled:
+  /// re-emits the sum whenever any source stream produces a new value, once
+  /// all have produced at least one.
+  Stream<int> _combineCounts(List<Stream<int>> sources) {
+    final last = List<int?>.filled(sources.length, null);
+    final controller = StreamController<int>.broadcast();
+    final subs = <StreamSubscription<int>>[];
 
     controller.onListen = () {
-      subA = a.listen((value) {
-        lastA = value;
-        maybeEmit();
-      });
-      subB = b.listen((value) {
-        lastB = value;
-        maybeEmit();
-      });
+      for (var i = 0; i < sources.length; i++) {
+        subs.add(sources[i].listen((value) {
+          last[i] = value;
+          if (last.every((v) => v != null)) controller.add(last.fold<int>(0, (s, v) => s + v!));
+        }));
+      }
     };
     controller.onCancel = () async {
-      await subA.cancel();
-      await subB.cancel();
+      for (final s in subs) {
+        await s.cancel();
+      }
+      subs.clear();
     };
     return controller.stream;
   }

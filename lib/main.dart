@@ -48,13 +48,35 @@ class _MyAppState extends State<MyApp> {
   final CredentialStore _credentialStore = CredentialStore();
   final AccountDirectory _accountDirectory = AccountDirectory();
   final KioskWindowService _kioskWindowService = KioskWindowService();
-  late final Dio _dio = Dio(BaseOptions(baseUrl: _apiBaseUrl));
+  // Short timeouts: an unreachable server must flip the app to offline mode
+  // quickly instead of freezing the cashier for a minute.
+  late final Dio _dio = Dio(BaseOptions(
+    baseUrl: _apiBaseUrl,
+    connectTimeout: const Duration(seconds: 6),
+    sendTimeout: const Duration(seconds: 20),
+    receiveTimeout: const Duration(seconds: 20),
+  ));
   late final ApiClient _apiClient =
-      ApiClient(dio: _dio, credentialStore: _credentialStore);
+      ApiClient(dio: _dio, credentialStore: _credentialStore, connectivityService: _connectivityService);
   late final AuthRepository _authRepository =
       AuthRepository(dio: _dio, credentialStore: _credentialStore);
   late final AppDatabase _db = _openAppDatabase();
-  final ConnectivityService _connectivityService = ConnectivityService();
+  late final ConnectivityService _connectivityService = ConnectivityService(serverProbe: _probeServer);
+
+  /// Is the backend reachable? A bare, unauthenticated request with a short
+  /// timeout (its own Dio, so it doesn't feed back into ApiClient).
+  Future<bool> _probeServer() async {
+    try {
+      await Dio(BaseOptions(
+        baseUrl: _apiBaseUrl,
+        connectTimeout: const Duration(seconds: 4),
+        receiveTimeout: const Duration(seconds: 6),
+      )).get<dynamic>('/config');
+      return true;
+    } on DioException catch (e) {
+      return e.response != null;
+    }
+  }
   late final CatalogSyncService _catalogSyncService =
       CatalogSyncService(apiClient: _apiClient, db: _db);
   late final SyncEngine _syncEngine = SyncEngine(
@@ -72,6 +94,7 @@ class _MyAppState extends State<MyApp> {
   List<int> _warehouseIds = const [];
   // Shown as "Продавец" on the POS screen.
   String? _adminName;
+  int? _adminId;
   // Empty until `_loadAccounts()` resolves - a cold start (truly no cached
   // accounts) and the brief moment before a warm start's secure-storage
   // read resolves look identical, so both correctly render the full login
@@ -126,6 +149,7 @@ class _MyAppState extends State<MyApp> {
       _permissions = result.permissions ?? [];
       _warehouseIds = result.warehouseIds ?? const [];
       _adminName = result.name ?? _pendingPinAccount?.name;
+      _adminId = result.adminId ?? _pendingPinAccount?.adminId;
       _pendingPinAccount = null;
       _showLoginForm = false;
     });
@@ -177,6 +201,7 @@ class _MyAppState extends State<MyApp> {
         permissions: _permissions!,
         warehouseIds: _warehouseIds,
         adminName: _adminName,
+        adminId: _adminId,
         apiClient: _apiClient,
         db: _db,
         connectivityService: _connectivityService,

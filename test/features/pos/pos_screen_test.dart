@@ -8,6 +8,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/format/money.dart';
+import 'package:pos_desktop/core/db/app_database.dart';
+import 'package:pos_desktop/core/db/local_store.dart';
+import 'package:drift/native.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/core/printer/printer_backend.dart';
 import 'package:pos_desktop/features/pos/pos_repository.dart';
@@ -249,7 +252,8 @@ class FakePosRepository extends PosRepository {
   Future<List<Map<String, dynamic>>> heldCarts() async => [];
 
   @override
-  Future<List<PosProduct>> searchProductOffline(String query) async => [];
+  Future<List<PosProduct>> searchProductOffline(String query) async =>
+      products.where((p) => p.code == query || p.name.toLowerCase().contains(query.toLowerCase())).toList();
 
   @override
   Future<Map<String, dynamic>> placeOrder({
@@ -270,8 +274,18 @@ class FakePosRepository extends PosRepository {
   }
 
   @override
-  Future<void> placeOrderOffline(Map<String, dynamic> cart, {double? paidAmount}) async {
+  Future<void> placeOrderOffline(
+    Map<String, dynamic> cart, {
+    double? paidAmount,
+    int? adminId,
+    String paymentMethod = 'cash_on_delivery',
+    double? cashAmount,
+    double? cardAmount,
+    double changeAmount = 0,
+  }) async {
     placeOrderOfflineCallCount++;
+    lastPaymentMethod = paymentMethod;
+    lastCashAmount = cashAmount;
     lastOfflineCart = cart;
     lastPaidAmount = paidAmount;
   }
@@ -314,6 +328,8 @@ Future<void> _pumpPos(
   ConnectivityService connectivity, {
   ShiftController? shiftController,
   String? sellerName,
+  LocalStore? store,
+  int? adminId,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1400, 900));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -325,6 +341,8 @@ Future<void> _pumpPos(
         receiptPrinterService: _fakeReceiptPrinterService(),
         shiftController: shiftController,
         sellerName: sellerName,
+        store: store,
+        adminId: adminId,
       ),
     ),
   );
@@ -353,6 +371,36 @@ Finder _confirmButton() =>
 Finder _rowField(String key) => find.byKey(ValueKey(key));
 
 void main() {
+  testWidgets('offline order is kept in the local database and is still there after a restart',
+      (WidgetTester tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final store = LocalStore(db);
+    ConnectivityService offline() =>
+        ConnectivityService(connectivitySource: FakeConnectivitySource([ConnectivityResult.none]));
+
+    await tester.runAsync(() async {
+      await _pumpPos(tester, FakePosRepository(), offline(), store: store, adminId: 7);
+      await _scan(tester, '999999');
+      await _scan(tester, '999999');
+      await Future<void>.delayed(const Duration(milliseconds: 100)); // persisted
+    });
+    expect(find.text('Test product'), findsOneWidget);
+
+    // "Restart": a brand-new screen + repository, same local database.
+    await tester.pumpWidget(const SizedBox());
+    await tester.runAsync(() async {
+      await _pumpPos(tester, FakePosRepository(), offline(), store: store, adminId: 7);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pump();
+    expect(find.text('Test product'), findsOneWidget);
+    expect(tester.widget<TextField>(_rowField('qty')).controller!.text, '2');
+
+    final saved = await tester.runAsync(() => store.readMap('pos.offline_cart.7'));
+    expect((saved!['items'] as List).single['quantity'], 2);
+  });
+
   testWidgets('order row: name + barcode, editable qty; price and % recalculate each other live',
       (WidgetTester tester) async {
     final repository = FakePosRepository(products: const [
@@ -581,7 +629,7 @@ void main() {
     expect(find.textContaining('Заказ пуст'), findsOneWidget);
   });
 
-  testWidgets('when connectivity drops mid-session, checkout queues the sale offline (cash only)',
+  testWidgets('when connectivity drops mid-session, checkout queues the sale offline (cash)',
       (WidgetTester tester) async {
     final repository = FakePosRepository();
     final connectivitySource = FakeConnectivitySource([ConnectivityResult.wifi]);
@@ -591,8 +639,10 @@ void main() {
     connectivitySource.emit([ConnectivityResult.none]);
 
     await _openPayment(tester);
-    // Card / mixed need a connection.
-    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Картой')).onPressed, isNull);
+    // Every method stays available offline (the card terminal works on its own).
+    expect(tester.widget<OutlinedButton>(find.widgetWithText(OutlinedButton, 'Картой')).onPressed, isNotNull);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Наличные'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Без сдачи'));
     await tester.pumpAndSettle();
     await tester.tap(_confirmButton());
@@ -605,6 +655,7 @@ void main() {
     expect(items.single, {
       'product_id': 1,
       'name': 'Test product',
+      'variant': null,
       'quantity': 1,
       'unit_price': 10.0,
     });
@@ -626,5 +677,51 @@ void main() {
     await shiftController.refresh();
     await tester.pumpAndSettle();
     expect(checkoutButton().onPressed, isNotNull);
+  });
+
+  testWidgets('offline: card and mixed payments are queued too, with their split', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(
+      tester,
+      repository,
+      ConnectivityService(connectivitySource: FakeConnectivitySource([ConnectivityResult.none])),
+    );
+    await _scan(tester, '999999');
+    await _scan(tester, '999999'); // 20 тг
+
+    await _openPayment(tester);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Смешанная'));
+    await tester.pumpAndSettle();
+    // On-screen keypad: clear, then type 5.
+    await tester.tap(find.byKey(const ValueKey('keypad-C')));
+    await tester.tap(find.byKey(const ValueKey('keypad-5')));
+    await tester.pumpAndSettle();
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
+
+    expect(repository.placeOrderCallCount, 0);
+    expect(repository.placeOrderOfflineCallCount, 1);
+    expect(repository.lastPaymentMethod, 'mixed');
+    expect(repository.lastCashAmount, 5);
+  });
+
+  testWidgets('cash: amount can be typed on the on-screen keypad, change is calculated', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    await _scan(tester, '999999'); // 10 тг
+
+    await _openPayment(tester);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Наличные'));
+    await tester.pumpAndSettle();
+    for (final k in ['1', '5', '.', '5', '⌫', '⌫']) {
+      await tester.tap(find.byKey(ValueKey('keypad-$k')));
+    }
+    await tester.pumpAndSettle();
+    expect(find.text(formatMoney(5)), findsOneWidget); // 15 - 10
+
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
+    expect(repository.lastPaidAmount, 15);
+    expect(repository.lastChangeAmount, 5);
   });
 }

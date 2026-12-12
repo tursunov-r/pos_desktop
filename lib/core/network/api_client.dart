@@ -1,47 +1,82 @@
 import 'package:dio/dio.dart';
 
 import '../auth/credential_store.dart';
+import '../connectivity/connectivity_service.dart';
 
 /// Wraps a [Dio] instance with an interceptor that attaches the current
 /// access token to every request and, on a 401, refreshes it once (via the
 /// cached refresh token) before retrying the original request. If the
 /// refresh itself fails, the original 401 is surfaced to the caller — the
 /// online screens' repositories treat that as "needs re-login".
+///
+/// Every request's outcome is also reported to [connectivityService]: any
+/// response means the server is reachable, a connection error/timeout means
+/// it isn't - that's what switches the app between online and offline mode.
 class ApiClient {
-  ApiClient({required Dio dio, required CredentialStore credentialStore})
+  ApiClient({required Dio dio, required CredentialStore credentialStore, this.connectivityService})
       : _dio = dio,
         _credentialStore = credentialStore {
     _dio.interceptors.add(
-      InterceptorsWrapper(onRequest: _onRequest, onError: _onError),
+      InterceptorsWrapper(onRequest: _onRequest, onResponse: _onResponse, onError: _onError),
     );
   }
 
   final Dio _dio;
   final CredentialStore _credentialStore;
+  final ConnectivityService? connectivityService;
 
   static const _refreshPath = '/admin/auth/refresh';
   static const _retriedAfterRefreshKey = 'retriedAfterRefresh';
+  static const _asAdminKey = 'asAdmin';
+
+  static const _connectionFailures = {
+    DioExceptionType.connectionError,
+    DioExceptionType.connectionTimeout,
+    DioExceptionType.sendTimeout,
+    DioExceptionType.receiveTimeout,
+  };
+
+  /// True if [error] means "the server couldn't be reached" (as opposed to
+  /// the server answering with an error).
+  static bool isConnectionFailure(Object error) =>
+      error is DioException && error.response == null && _connectionFailures.contains(error.type);
 
   /// Short-lived in-memory access token. Not persisted — set after a
   /// successful [AuthRepository.login] and updated after each refresh.
   String? _accessToken;
 
+  /// Access tokens of OTHER admins on this terminal, obtained on demand by
+  /// [requestAs] for replaying their offline-queued actions.
+  final Map<int, String> _otherTokens = {};
+
   void setAccessToken(String accessToken) => _accessToken = accessToken;
 
   void _onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    if (_accessToken != null) {
+    if (_accessToken != null && options.extra[_asAdminKey] == null) {
       options.headers['Authorization'] = 'Bearer $_accessToken';
     }
     handler.next(options);
   }
 
+  void _onResponse(Response<dynamic> response, ResponseInterceptorHandler handler) {
+    connectivityService?.reportServerReachable(true);
+    handler.next(response);
+  }
+
   Future<void> _onError(DioException error, ErrorInterceptorHandler handler) async {
+    if (error.response != null) {
+      connectivityService?.reportServerReachable(true);
+    } else if (_connectionFailures.contains(error.type)) {
+      connectivityService?.reportServerReachable(false);
+    }
+
     final requestOptions = error.requestOptions;
     final isUnauthorized = error.response?.statusCode == 401;
     final alreadyRetried = requestOptions.extra[_retriedAfterRefreshKey] == true;
     final isRefreshCall = requestOptions.path == _refreshPath;
+    final isOtherAdmin = requestOptions.extra[_asAdminKey] != null;
 
-    if (!isUnauthorized || alreadyRetried || isRefreshCall) {
+    if (!isUnauthorized || alreadyRetried || isRefreshCall || isOtherAdmin) {
       return handler.next(error);
     }
 
@@ -76,6 +111,54 @@ class ApiClient {
       return true;
     } on DioException {
       return false;
+    }
+  }
+
+  Future<String?> _refreshFor(int adminId) async {
+    final refreshToken = await _credentialStore.refreshTokenFor(adminId);
+    if (refreshToken == null) return null;
+    final response = await _dio.post<Map<String, dynamic>>(_refreshPath, data: {'refresh_token': refreshToken});
+    final data = response.data!;
+    await _credentialStore.updateRefreshTokenFor(adminId, data['refresh_token'] as String);
+    return _otherTokens[adminId] = data['access_token'] as String;
+  }
+
+  /// Sends a request with [adminId]'s own session - used by the sync engine
+  /// so an action queued offline by one employee is attributed to them even
+  /// if someone else is logged in on the terminal when it syncs. Null or the
+  /// active admin = an ordinary request.
+  Future<Response<T>> requestAs<T>(
+    int? adminId,
+    String method,
+    String path, {
+    dynamic data,
+    Map<String, dynamic>? queryParameters,
+  }) async {
+    final active = await _credentialStore.activeAdminId();
+    if (adminId == null || adminId == active) {
+      return _dio.request<T>(path, data: data, queryParameters: queryParameters, options: Options(method: method));
+    }
+    Future<Response<T>> send(String token) => _dio.request<T>(
+          path,
+          data: data,
+          queryParameters: queryParameters,
+          options: Options(
+            method: method,
+            headers: {'Authorization': 'Bearer $token'},
+            extra: {_asAdminKey: adminId},
+          ),
+        );
+    final token = _otherTokens[adminId] ?? await _refreshFor(adminId);
+    if (token == null) {
+      throw StateError('Нет сохранённой сессии сотрудника #$adminId — нужен его вход с интернетом');
+    }
+    try {
+      return await send(token);
+    } on DioException catch (e) {
+      if (e.response?.statusCode != 401) rethrow;
+      final fresh = await _refreshFor(adminId);
+      if (fresh == null) rethrow;
+      return send(fresh);
     }
   }
 

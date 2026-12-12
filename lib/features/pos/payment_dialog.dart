@@ -35,12 +35,13 @@ const _banknotes = [500, 1000, 2000, 5000, 10000, 20000];
 /// the received amount (banknote shortcuts, custom amount, or "Без сдачи")
 /// before the order can be confirmed; change is computed automatically.
 class PaymentDialog extends StatefulWidget {
-  const PaymentDialog({super.key, required this.total, required this.allowNonCash});
+  const PaymentDialog({super.key, required this.total, this.offline = false});
 
   final double total;
 
-  /// False offline - only cash sales can be queued without a connection.
-  final bool allowNonCash;
+  /// No server connection: every method is still available (a card terminal
+  /// works on its own), the sale is just queued and synced later.
+  final bool offline;
 
   @override
   State<PaymentDialog> createState() => _PaymentDialogState();
@@ -57,7 +58,6 @@ class _PaymentDialogState extends State<PaymentDialog> {
   @override
   void initState() {
     super.initState();
-    if (!widget.allowNonCash) _method = _Method.cash;
     _amountController.addListener(() => setState(() {}));
   }
 
@@ -80,10 +80,30 @@ class _PaymentDialogState extends State<PaymentDialog> {
 
   String _plain(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
 
-  void _setAmount(double v) {
-    _amountController.text = _plain(v);
-    _amountController.selection = TextSelection.collapsed(offset: _amountController.text.length);
+  void _setAmount(double v) => _setText(_plain(v));
+
+  void _setText(String text) {
+    _amountController.text = text;
+    _amountController.selection = TextSelection.collapsed(offset: text.length);
     _amountFocus.requestFocus();
+  }
+
+  /// On-screen keypad (same keys as the web POS payment modal).
+  void _keypad(String key) {
+    final text = _amountController.text;
+    switch (key) {
+      case '⌫':
+        if (text.isNotEmpty) _setText(text.substring(0, text.length - 1));
+      case 'C':
+        _setText('');
+      case '.':
+        if (!text.contains('.') && !text.contains(',')) _setText(text.isEmpty ? '0.' : '$text.');
+      default:
+        // Up to 2 decimals.
+        final sep = text.indexOf(RegExp(r'[.,]'));
+        if (sep != -1 && text.length - sep > 2) return;
+        _setText(text == '0' ? key : text + key);
+    }
   }
 
   bool get _canConfirm {
@@ -148,7 +168,7 @@ class _PaymentDialogState extends State<PaymentDialog> {
           ],
         ),
         content: SizedBox(
-          width: 560,
+          width: 820,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -157,21 +177,34 @@ class _PaymentDialogState extends State<PaymentDialog> {
                 children: [
                   _methodButton(_Method.cash, Icons.payments_outlined, 'Наличные'),
                   const SizedBox(width: 8),
-                  _methodButton(_Method.card, Icons.credit_card, 'Картой', enabled: widget.allowNonCash),
+                  _methodButton(_Method.card, Icons.credit_card, 'Картой'),
                   const SizedBox(width: 8),
-                  _methodButton(_Method.mixed, Icons.call_split, 'Смешанная', enabled: widget.allowNonCash),
+                  _methodButton(_Method.mixed, Icons.call_split, 'Смешанная'),
                 ],
               ),
-              if (!widget.allowNonCash)
+              if (widget.offline)
                 const Padding(
                   padding: EdgeInsets.only(top: 8),
-                  child: Text('Нет связи с сервером — доступна только оплата наличными.',
+                  child: Text('Нет связи с сервером — заказ сохранится на кассе и отправится на сервер автоматически.',
                       style: TextStyle(color: Colors.orange)),
                 ),
               const SizedBox(height: 20),
-              if (_method == _Method.cash) ..._cashSection(),
-              if (_method == _Method.card) _cardSection(),
-              if (_method == _Method.mixed) ..._mixedSection(),
+              if (_method == _Method.card)
+                _cardSection()
+              else if (_method != null)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: _method == _Method.cash ? _cashSection() : _mixedSection(),
+                      ),
+                    ),
+                    const SizedBox(width: 20),
+                    _buildKeypad(),
+                  ],
+                ),
             ],
           ),
         ),
@@ -183,6 +216,53 @@ class _PaymentDialogState extends State<PaymentDialog> {
             child: const Text('Оформить заказ', style: TextStyle(fontSize: 16)),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildKeypad() {
+    const keys = [
+      ['7', '8', '9'],
+      ['4', '5', '6'],
+      ['1', '2', '3'],
+      ['.', '0', '⌫'],
+    ];
+    Widget key(String k, {Color? color}) => Padding(
+          padding: const EdgeInsets.all(4),
+          child: SizedBox(
+            width: 76,
+            height: 60,
+            child: OutlinedButton(
+              key: ValueKey('keypad-$k'),
+              style: OutlinedButton.styleFrom(padding: EdgeInsets.zero, foregroundColor: color),
+              onPressed: () => _keypad(k),
+              child: k == '⌫'
+                  ? const Icon(Icons.backspace_outlined)
+                  : Text(k, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600)),
+            ),
+          ),
+        );
+    // ExcludeFocus: keypad taps must not steal focus from the amount field
+    // (physical keyboard input keeps going there).
+    return ExcludeFocus(
+      child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final row in keys) Row(mainAxisSize: MainAxisSize.min, children: [for (final k in row) key(k)]),
+        Padding(
+          padding: const EdgeInsets.all(4),
+          child: SizedBox(
+            width: 236,
+            height: 48,
+            child: OutlinedButton(
+              key: const ValueKey('keypad-C'),
+              style: OutlinedButton.styleFrom(foregroundColor: Colors.red.shade700),
+              onPressed: () => _keypad('C'),
+              child: const Text('Очистить', style: TextStyle(fontSize: 16)),
+            ),
+          ),
+        ),
+      ],
       ),
     );
   }

@@ -8,11 +8,24 @@ part 'app_database.g.dart';
 /// data for offline lookups, plus an outbox of sales and stock revisions
 /// made while offline, synced once connectivity returns.
 @DriftDatabase(
-  tables: [ProductCache, WarehouseStockCache, OutboxSale, OutboxRevisionItem],
+  tables: [ProductCache, WarehouseStockCache, OutboxSale, OutboxRevisionItem, OutboxShiftEvent, LocalKv],
 )
 class AppDatabase extends _$AppDatabase {
   AppDatabase(super.executor);
 
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+        onCreate: (m) => m.createAll(),
+        onUpgrade: (m, from, to) async {
+          if (from < 2) {
+            await m.addColumn(outboxSale, outboxSale.adminId);
+            await m.addColumn(outboxSale, outboxSale.lastError);
+            await m.createTable(outboxShiftEvent);
+            await m.createTable(localKv);
+          }
+        },
+      );
 }

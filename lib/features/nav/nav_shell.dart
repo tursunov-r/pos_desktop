@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/auth_repository.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
@@ -16,6 +18,8 @@ import 'package:pos_desktop/features/shift/shift_bar.dart';
 import 'package:pos_desktop/features/shift/shift_repository.dart';
 import 'package:pos_desktop/features/sync/needs_attention_banner.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
+import 'package:pos_desktop/features/sync/sync_status_button.dart';
+import 'package:pos_desktop/core/db/local_store.dart';
 
 /// Renders the nav entries granted by [permissions] and routes to the real
 /// screens (`PosScreen` for `'pos'`; stock-revision selection UI for
@@ -28,6 +32,7 @@ class NavShell extends StatefulWidget {
     required this.permissions,
     this.warehouseIds = const [],
     this.adminName,
+    this.adminId,
     required this.apiClient,
     required this.db,
     required this.connectivityService,
@@ -45,6 +50,9 @@ class NavShell extends StatefulWidget {
 
   /// The logged-in admin's name - shown as "Продавец" on the POS screen.
   final String? adminName;
+
+  /// The logged-in admin - offline shift events/sales are recorded under it.
+  final int? adminId;
   final ApiClient apiClient;
   final AppDatabase db;
   final ConnectivityService connectivityService;
@@ -81,8 +89,14 @@ Future<void> performLogout(AuthRepository authRepository, VoidCallback onLoggedO
 
 class _NavShellState extends State<NavShell> {
   int _selectedIndex = 0;
-  late final ShiftController _shiftController =
-      ShiftController(repository: ShiftRepository(apiClient: widget.apiClient));
+  late final LocalStore _store = LocalStore(widget.db);
+  late final ShiftController _shiftController = ShiftController(
+    repository: ShiftRepository(apiClient: widget.apiClient),
+    syncEngine: widget.syncEngine,
+    store: _store,
+    connectivity: widget.connectivityService,
+    adminId: widget.adminId,
+  );
 
   @override
   void dispose() {
@@ -123,6 +137,10 @@ class _NavShellState extends State<NavShell> {
             child: Row(
               children: [
                 NavigationRail(
+                  trailing: Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: SyncStatusButton(syncEngine: widget.syncEngine),
+                  ),
                   selectedIndex: selectedIndex,
                   onDestinationSelected: (index) => setState(() => _selectedIndex = index),
                   destinations: [
@@ -227,6 +245,10 @@ class _NavShellState extends State<NavShell> {
           receiptPrinterService: widget.receiptPrinterService,
           shiftController: _shiftController,
           sellerName: widget.adminName,
+          adminId: widget.adminId,
+          store: _store,
+          onSaleCompleted: (offline) =>
+              offline ? unawaited(widget.syncEngine.syncNow()) : widget.syncEngine.refreshCatalogSoon(),
         );
       case 'inventory_revision':
         // No revision-creation/selection UI exists in this plan (Tasks 17/18

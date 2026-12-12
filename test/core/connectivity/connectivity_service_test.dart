@@ -60,4 +60,26 @@ void main() {
 
     expect(await service.isOnlineNow(), false);
   });
+
+  test('network up but server unreachable counts as offline until the probe succeeds', () async {
+    final fake = FakeConnectivitySource([ConnectivityResult.wifi]);
+    var serverUp = false;
+    final service = ConnectivityService(connectivitySource: fake, serverProbe: () async => serverUp);
+    final events = <bool>[];
+    final sub = service.onlineStream.listen(events.add);
+
+    expect(await service.isOnlineNow(), isTrue);
+    service.reportServerReachable(false); // e.g. a request timed out
+    expect(await service.isOnlineNow(), isFalse);
+
+    serverUp = true;
+    service.reportServerReachable(true); // probe / any response came back
+    expect(await service.isOnlineNow(), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    expect(events, [false, true]);
+
+    await sub.cancel();
+    service.dispose();
+    fake.dispose();
+  });
 }

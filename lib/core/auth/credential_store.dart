@@ -39,6 +39,21 @@ class FlutterSecureStorageAdapter implements SecureStorageLike {
   Future<void> deleteAll() => _storage.deleteAll();
 }
 
+/// Last known identity of an admin who has logged in on this terminal.
+class CachedAdminProfile {
+  const CachedAdminProfile({
+    required this.adminId,
+    required this.name,
+    required this.permissions,
+    required this.warehouseIds,
+  });
+
+  final int adminId;
+  final String? name;
+  final List<String> permissions;
+  final List<int> warehouseIds;
+}
+
 /// Stores the admin's identity and a locally-derived password hash so login
 /// can be verified offline, without ever persisting the plaintext password
 /// or the server's own password hash.
@@ -63,11 +78,21 @@ class CredentialStore {
   static const _permissionsKey = 'pos_desktop.credential.permissions';
   static const _refreshTokenKey = 'pos_desktop.credential.refresh_token';
 
+  // Per-admin entries: several employees share one terminal, and each one's
+  // offline-queued sales/shift events must later be replayed with THEIR own
+  // session - so every admin keeps their own refresh token, profile (for an
+  // offline login) and PIN hash (for an offline PIN login).
+  static String _adminRefreshTokenKey(int adminId) => 'pos_desktop.admin.$adminId.refresh_token';
+  static String _adminProfileKey(int adminId) => 'pos_desktop.admin.$adminId.profile';
+  static String _adminPinKey(int adminId) => 'pos_desktop.admin.$adminId.pin';
+
   Future<void> saveAfterOnlineLogin({
     required int adminId,
     required String password,
     required List<String> permissions,
     required String refreshToken,
+    String? name,
+    List<int>? warehouseIds,
   }) async {
     final salt = _generateSalt();
     final hash = _hash(password, salt);
@@ -77,6 +102,7 @@ class CredentialStore {
     await _storage.write(key: _saltKey, value: _toHex(salt));
     await _storage.write(key: _permissionsKey, value: jsonEncode(permissions));
     await _storage.write(key: _refreshTokenKey, value: refreshToken);
+    await _saveAdmin(adminId, refreshToken, permissions, name, warehouseIds);
   }
 
   /// Switches the active session to an admin who logged in via PIN rather
@@ -87,12 +113,81 @@ class CredentialStore {
     required int adminId,
     required List<String> permissions,
     required String refreshToken,
+    String? pin,
+    String? name,
+    List<int>? warehouseIds,
   }) async {
     await _storage.write(key: _adminIdKey, value: adminId.toString());
     await _storage.delete(key: _passwordHashKey);
     await _storage.delete(key: _saltKey);
     await _storage.write(key: _permissionsKey, value: jsonEncode(permissions));
     await _storage.write(key: _refreshTokenKey, value: refreshToken);
+    await _saveAdmin(adminId, refreshToken, permissions, name, warehouseIds);
+    if (pin != null) {
+      final salt = _generateSalt();
+      await _storage.write(
+        key: _adminPinKey(adminId),
+        value: jsonEncode({'hash': _toHex(_hash(pin, salt)), 'salt': _toHex(salt)}),
+      );
+    }
+  }
+
+  Future<void> _saveAdmin(
+    int adminId,
+    String refreshToken,
+    List<String> permissions,
+    String? name,
+    List<int>? warehouseIds,
+  ) async {
+    await _storage.write(key: _adminRefreshTokenKey(adminId), value: refreshToken);
+    await _storage.write(
+      key: _adminProfileKey(adminId),
+      value: jsonEncode({'permissions': permissions, 'name': name, 'warehouse_ids': warehouseIds ?? const <int>[]}),
+    );
+  }
+
+  /// What an offline login hands back: the admin's last known profile.
+  Future<CachedAdminProfile?> adminProfile(int adminId) async {
+    final raw = await _storage.read(key: _adminProfileKey(adminId));
+    if (raw == null) return null;
+    final json = jsonDecode(raw) as Map<String, dynamic>;
+    return CachedAdminProfile(
+      adminId: adminId,
+      name: json['name'] as String?,
+      permissions: (json['permissions'] as List? ?? const []).cast<String>(),
+      warehouseIds: (json['warehouse_ids'] as List? ?? const []).map((e) => (e as num).toInt()).toList(),
+    );
+  }
+
+  /// True if [pin] matches the PIN this admin last logged in with online on
+  /// this terminal. False if it doesn't, or if they never did.
+  Future<bool> verifyPinOffline(int adminId, String pin) async {
+    final raw = await _storage.read(key: _adminPinKey(adminId));
+    if (raw == null) return false;
+    final json = jsonDecode(raw) as Map<String, dynamic>;
+    return _toHex(_hash(pin, _fromHex(json['salt'] as String))) == json['hash'];
+  }
+
+  Future<bool> hasOfflinePin(int adminId) async => await _storage.read(key: _adminPinKey(adminId)) != null;
+
+  /// Makes [adminId] the terminal's active session again without a server
+  /// round-trip (offline login): the API client will refresh with THEIR
+  /// refresh token as soon as the server is back.
+  Future<void> activateCachedSession(int adminId) async {
+    final profile = await adminProfile(adminId);
+    await _storage.write(key: _adminIdKey, value: adminId.toString());
+    final token = await _storage.read(key: _adminRefreshTokenKey(adminId));
+    if (token != null) await _storage.write(key: _refreshTokenKey, value: token);
+    if (profile != null) await _storage.write(key: _permissionsKey, value: jsonEncode(profile.permissions));
+  }
+
+  Future<int?> activeAdminId() async => int.tryParse(await _storage.read(key: _adminIdKey) ?? '');
+
+  Future<String?> refreshTokenFor(int adminId) => _storage.read(key: _adminRefreshTokenKey(adminId));
+
+  Future<void> updateRefreshTokenFor(int adminId, String refreshToken) async {
+    await _storage.write(key: _adminRefreshTokenKey(adminId), value: refreshToken);
+    if (await activeAdminId() == adminId) await _storage.write(key: _refreshTokenKey, value: refreshToken);
   }
 
   Future<bool> verifyOffline(String password) async {
@@ -112,8 +207,11 @@ class CredentialStore {
   /// re-login — used after the API client exchanges a refresh token for a
   /// new access/refresh pair (this project's refresh tokens are
   /// rotate-on-use, so the old one must be replaced immediately).
-  Future<void> updateRefreshToken(String refreshToken) =>
-      _storage.write(key: _refreshTokenKey, value: refreshToken);
+  Future<void> updateRefreshToken(String refreshToken) async {
+    await _storage.write(key: _refreshTokenKey, value: refreshToken);
+    final adminId = await activeAdminId();
+    if (adminId != null) await _storage.write(key: _adminRefreshTokenKey(adminId), value: refreshToken);
+  }
 
   Future<List<String>?> cachedPermissions() async {
     final raw = await _storage.read(key: _permissionsKey);
