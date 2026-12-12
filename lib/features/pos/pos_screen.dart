@@ -983,15 +983,18 @@ class _PosScreenState extends State<PosScreen> {
                         ),
                     ],
                   ),
-                  const Divider(height: 24),
+                  const Divider(height: 20),
+                  // Breakdown scrolls if the window is short; ИТОГО is pinned.
                   Expanded(child: SingleChildScrollView(child: Column(children: _buildTotals(online, lines)))),
+                  const Divider(height: 16),
+                  _totalRow(),
                   if (_shiftBlocksSales)
                     Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text('Смена не начата — нажмите «Начать смену», чтобы оформлять заказы',
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text('Смена не начата — нажмите «Начать смену»',
                           style: TextStyle(color: Colors.red.shade700, fontWeight: FontWeight.w600)),
                     ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   OutlinedButton.icon(
                     onPressed: online && lines.isNotEmpty && !_busy ? _holdCart : null,
                     style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48)),
@@ -1015,14 +1018,13 @@ class _PosScreenState extends State<PosScreen> {
   }
 
   List<Widget> _buildTotals(bool online, List<_CartLine> lines) {
-    Widget row(String label, String value, {bool big = false, Color? color}) => Padding(
+    Widget row(String label, String value, {Color? color}) => Padding(
           padding: const EdgeInsets.symmetric(vertical: 3),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(label, style: TextStyle(fontSize: big ? 22 : 15, fontWeight: big ? FontWeight.w700 : null)),
-              Text(value,
-                  style: TextStyle(fontSize: big ? 28 : 15, fontWeight: big ? FontWeight.w800 : FontWeight.w600, color: color)),
+              Text(label, style: const TextStyle(fontSize: 15)),
+              Text(value, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: color)),
             ],
           ),
         );
@@ -1058,10 +1060,16 @@ class _PosScreenState extends State<PosScreen> {
         widgets.add(minus('Скидка на позиции', discount));
       }
     }
-    widgets.add(const Divider(height: 20));
-    widgets.add(row('Итого', formatMoney(_total), big: true));
     return widgets;
   }
+
+  Widget _totalRow() => Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          const Text('Итого', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+          Text(formatMoney(_total), style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800)),
+        ],
+      );
 }
 
 /// Date and time in the side panel - ticks on its own so the rest of the
