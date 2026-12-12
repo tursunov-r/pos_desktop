@@ -408,7 +408,166 @@ price edit") — описано здесь как пример того, как 
 
 ---
 
-## 7. Чеклист при портировании в pos_desktop
+## 7. Чеки — что в них есть и как формируются
+
+Печать чека НЕ отдельный бэкенд-эндпоинт — это чисто клиентская сборка из данных,
+которые уже есть в ответе `place_order`/текущей корзины. Два уже существующих
+клиента собирают один и тот же набор данных по-разному (веб печатает HTML в
+браузере, pos_desktop шлёт сырые ESC/POS-байты на термопринтер) — ниже оба,
+плюс что именно из бэкенда для этого берётся.
+
+### Откуда берутся данные
+
+1. **Корзина ДО оформления заказа** (`GET /cart`/любая мутация корзины,
+   `_build_cart_dict` в `pos_service.py`) — нужно снэпшотить её ПЕРЕД вызовом
+   `POST /order/order-place`, потому что `place_order` в конце очищает и удаляет
+   корзину:
+   - `items[]`: `product_name`, `product_code`, `variant`, `quantity`, `price`
+     (текущая цена за единицу), `original_price` (цена при добавлении, см.
+     раздел 4), `discount_percent` (вычисляется на лету).
+   - `subtotal`, `item_discount` (см. ниже — ВКЛЮЧАЕТ построчные скидки,
+     раздел 4), `ext_discount` (скидка на весь чек), `coupon_discount`.
+2. **Ответ `place_order`** (`{"order": {...}}`, `_build_order_dict` в
+   `order_service.py`) — после заказа:
+   - `id` — номер чека.
+   - `created_at` — **наивная UTC-строка без таймзоны** (`str(order.created_at)`,
+     например `"2026-12-12 11:34:06.123456"`, без `Z`/`+05:00`). Критично: НИ
+     ОДИН клиент не должен скармливать её напрямую в `new Date(...)` /
+     `DateTime.parse(...)` — оба рантайма тогда трактуют строку как УЖЕ
+     локальное время и просто покажут сырое UTC-значение под видом локального
+     (кассир в Алматы увидит на 5 часов раньше реального). Правильный паттерн
+     (одинаковый в обоих клиентах): явно пометить строку как UTC, потом дать
+     рантайму сконвертировать в часовой пояс ТЕКУЩЕГО устройства печати (не
+     хардкодить конкретный город):
+     - Web: `raw.replace(" ", "T") + "Z"` → `new Date(...)` → `.toLocaleString()`.
+     - Dart: `raw.replaceFirst(' ', 'T')`, добавить `Z` если нет уже
+       `Z`/`[+-]HH:MM` на конце → `DateTime.tryParse(...)` → `.toLocal()`.
+   - `payment_method` — сырая бэкенд-строка (`cash_on_delivery`/`card_terminal`/
+     `mixed`), ВСЕГДА переводить на русский перед печатью (см. ниже).
+   - `order_amount` — итог (= то, что было `cart.total` на момент оформления).
+   - `paid_amount` — сколько ПОЛУЧЕНО наличными (для `mixed` — только наличная
+     часть, не вся сумма; для `card_terminal` фактически не используется).
+   - `cash_amount` / `card_amount` — разбивка по способу (ненулевые в т.ч. для
+     `mixed`).
+   - `bring_change_amount` — сдача, выданная наличными.
+
+### Способ оплаты — словарь меток (обязательно переводить)
+
+- Веб: `PAYMENT_METHOD_LABELS` в `app/frontend/src/utils/orderStatus.js` —
+  общий словарь на все статусы оплаты в системе (не только POS), `cash_on_delivery`
+  → `"Наличными при получении"`, `card_terminal` → `"Оплата картой (терминал)"`,
+  `mixed` → `"Смешанная оплата"`.
+- pos_desktop: локальный `_paymentMethodLabels` в `receipt_formatter.dart` —
+  только 3 ключа, актуальных для POS (`наличными`/`картой`/`смешанная`,
+  короче, т.к. место на чеке 32/48 символов). Не нужно импортировать общий
+  веб-словарь — для чека специально используется более короткая формулировка.
+
+### Построчная скидка на чеке
+
+Печатается только если `original_price > price` у позиции (см. раздел 4):
+- Веб (HTML): старая цена зачёркнута, новая цена рядом, `(-N%)` серым.
+- pos_desktop (ESC/POS, plain text, нет зачёркивания в принципе): текстом —
+  `2 x 165.00 (было 220.00, -25%) = 330.00`.
+
+### Сводка под списком позиций
+
+Единообразно в обоих клиентах, только показывать строку если сумма > 0:
+```
+Подытог               = cart.subtotal
+Скидка на товары       = cart.item_discount   (если > 0)
+Скидка на чек          = cart.ext_discount    (если > 0; веб называет её так же)
+Купон                  = cart.coupon_discount  (если > 0)
+Итого                  = order.order_amount   (жирным)
+Оплата                 = переведённая метка способа оплаты
+```
+
+### Строка оплаты/сдачи (добавлено после основного релиза фичи)
+
+- `payment_method == "mixed"` → всегда печатать `Наличными: cash_amount` и
+  `Картой: card_amount` отдельными строками.
+- Если `cash_amount > 0` (т.е. была наличная составляющая — чистый нал ИЛИ
+  наличная часть mixed) → `Получено наличными: paid_amount`.
+- Если `bring_change_amount > 0` → `Сдача: bring_change_amount`.
+- Для чистого `card_terminal` ничего из этого не печатается (весь нал = 0).
+
+### Реализация — веб (`app/frontend/src/views/admin/pos/AdminPos.vue`)
+
+- `placeOrder(payment)` снэпшотит `soldItems` (из `this.cart.items`, включая
+  `original_price`/`discount_percent`) и `cartSummary` (`subtotal`,
+  `item_discount` как `itemDiscount`, `ext_discount` как `extDiscount`,
+  `coupon_discount` как `couponDiscount`) **ДО** вызова `POST /order/order-place`
+  — после ответа зовёт `printReceipt(data.order, soldItems, cartSummary)`.
+- `printReceipt(order, items, cartSummary)` — открывает `window.open(...)`,
+  пишет HTML-документ (моноширинный шрифт, ширина 280px — под визуальную
+  имитацию чековой ленты в браузерном окне печати) и зовёт `win.print()`.
+  Это НЕ термопринтер — обычный диалог печати браузера/ОС, печатает куда
+  угодно, включая виртуальный PDF-принтер. Управляется флагом настройки
+  `pos_receipt_settings.web_print_enabled` (`this.webPrintEnabled`) — если
+  `false`, `printReceipt` сразу выходит, ничего не печатая.
+- Вспомогательная `parseServerDate(raw)` в `<script>` — ровно паттерн выше
+  (replace+Z), общая для чека и для `ShiftElapsedLabel.vue`'s аналогичной
+  проблемы (раздел про смены).
+
+### Реализация — pos_desktop (термопринтер, ESC/POS)
+
+Три файла в `lib/features/receipt/`:
+
+- **`receipt_data.dart`** — чистые модели, без логики:
+  - `ReceiptLine(name, quantity, unitPrice, originalPrice?, discountPercent?)`,
+    `hasItemDiscount` = `originalPrice != null && originalPrice! > unitPrice`.
+  - `ReceiptData(shopName, shopAddress?, shopPhone?, items, discount, total,
+    paymentMethod, cashAmount?, cardAmount?, changeAmount?, receiptNumber,
+    timestamp)` — `discount` тут ОДНО число (не разбивка на
+    item/ext/coupon — на термочеке их не разделяют отдельными строками, в
+    отличие от веба), `timestamp` — уже готовый `DateTime` в МЕСТНОМ времени
+    устройства (конвертация делается ДО создания `ReceiptData`, не внутри).
+  - `subtotal` — геттер, сумма `lineTotal` по всем строкам.
+- **`receipt_formatter.dart`** — `buildReceiptLines(data, {charsPerLine})` →
+  `List<String>`: шапка (название/адрес/телефон магазина) → дата+время+номер
+  чека → позиции (с "было X, -N%" если скидка) → подытог/скидка/итого →
+  оплата (с веткой `mixed` отдельно) → получено/сдача. `charsPerLineForPaperWidth`
+  мапит 58мм→32 символа, 80мм(и больше)→48 — грубая оценка для среднестатистического
+  шрифта китайских ESC/POS-клонов, не гарантия для каждой модели.
+  `buildReceiptBytes(data, {paperWidthMm})` оборачивает текст в ESC/POS: `ESC @`
+  (инициализация) + CP866-байты текста (см. `core/printer/cp866.dart` — обычные
+  дешёвые принтеры не понимают UTF-8, нужна кодовая страница) + `GS V 0` (полная
+  отрезка).
+- **`receipt_printer_service.dart`** — `ReceiptPrinterService.printReceipt(...)`:
+  читает сохранённые локально (secure storage) имя принтера + ширину бумаги
+  (`loadPrinterSettings`), читает закэшированный `GET /config` (имя/адрес/телефон
+  магазина из `general`, допустимые ширины бумаги из `pos_receipt_settings`),
+  собирает `ReceiptData`, зовёт `PrinterBackend.printRaw(...)`. **Никогда не
+  бросает** — если принтер не настроен или печать упала, тихо возвращает
+  `false`: печать чека не должна откатывать/блокировать уже состоявшуюся продажу.
+  `timestamp` — опциональный параметр, по умолчанию `DateTime.now()` (это
+  осознанно верно для офлайн-продажи — там ещё нет серверного заказа/времени,
+  значит печатаем момент фактической продажи на устройстве).
+
+Точка вызова — `lib/features/pos/pos_screen.dart`:
+- `_checkout()` после онлайн `_repo.placeOrder(...)` достаёт из ответа
+  `result['order']['id']` (номер чека) И `result['order']['created_at']`
+  (`orderCreatedAt`), передаёт оба в `_printReceipt(...)`.
+- `_printReceipt(...)` строит `List<ReceiptLine>` из `_CartLine` (тех же
+  объектов, что рисуют экран корзины — те же `originalPrice`/`discountPercent`,
+  никакого отдельного маппинга для чека не придумывается), считает `discount`
+  как сумму `item_discount + ext_discount + coupon_discount` из снэпшота
+  корзины (здесь, в отличие от веба, это ОДНО число — печатается одной строкой
+  "Скидка:"), и парсит `orderCreatedAt` через приватный `_parseServerUtc(raw)`
+  (тот же replace+Z паттерн) → `.toLocal()` → передаёт как `timestamp`. Для
+  офлайн-продажи `orderCreatedAt` остаётся `null`, `timestamp` не передаётся —
+  срабатывает дефолт `DateTime.now()` внутри сервиса.
+
+### admin_mobile — чеков пока нет
+
+В `admin_mobile` POS-экран (`lib/features/pos/pos_screen.dart`) вообще не
+печатает и не показывает чек — после оформления просто `SnackBar`. Если эту
+фичу туда понесут, портировать нужно по образцу pos_desktop (тот же набор
+полей выше), а не веба — admin_mobile это телефон/планшет кассира, не десктоп
+с браузерной печатью.
+
+---
+
+## 8. Чеклист при портировании в pos_desktop
 
 Когда берём очередную фичу отсюда в pos_desktop:
 
