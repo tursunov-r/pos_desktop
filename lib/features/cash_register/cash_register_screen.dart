@@ -18,6 +18,11 @@ const _periods = {
 };
 const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата'};
 const _statusLabels = {'completed': 'Выполнено', 'pending': 'В ожидании', 'approved': 'Одобрено', 'rejected': 'Отклонено'};
+// Every register transaction tracks physical cash EXCEPT a card sale
+// (logged only for visibility, never affects balance) - green/blue so cash
+// vs. card reads at a glance, same convention as the web admin.
+const _paymentMethodLabels = {'cash': 'Наличные', 'card': 'Картой'};
+const _paymentMethodColors = {'cash': Colors.green, 'card': Colors.blue};
 
 /// The terminal's own cash register (whichever warehouse the admin's
 /// current shift is pinned to) with its finance report, recount and
@@ -243,9 +248,31 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                     const Text('Последние операции', style: TextStyle(fontWeight: FontWeight.bold)),
                     for (final txn in (_registerData!['transactions'] as List).cast<Map<String, dynamic>>())
                       ListTile(
-                        title: Text(
-                          '${_typeLabels[txn['type']] ?? txn['type']}: ${_money(txn['amount'])} '
-                          '(${_statusLabels[txn['status']] ?? txn['status']})',
+                        title: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${_typeLabels[txn['type']] ?? txn['type']}: ${_money(txn['amount'])} '
+                                '(${_statusLabels[txn['status']] ?? txn['status']})',
+                              ),
+                            ),
+                            if (txn['payment_method'] != null)
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: (_paymentMethodColors[txn['payment_method']] ?? Colors.grey).withValues(alpha: 0.12),
+                                  border: Border.all(color: _paymentMethodColors[txn['payment_method']] ?? Colors.grey),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  _paymentMethodLabels[txn['payment_method']] ?? txn['payment_method'].toString(),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: _paymentMethodColors[txn['payment_method']] ?? Colors.grey,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                         subtitle: Text([
                           if (txn['created_by_admin_name'] != null) 'Внёс: ${txn['created_by_admin_name']}',

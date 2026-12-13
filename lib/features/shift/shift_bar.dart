@@ -399,7 +399,7 @@ class _ShiftBarState extends State<ShiftBar> {
           content: Text(
             result.totalAmount > 0
                 ? 'К выдаче: ${formatMoney(result.totalAmount)}.\n'
-                    'Наличные выдаются из кассы склада после подтверждения старшим администратором.'
+                    'Сумма уже списана из кассы склада — выдайте её продавцу сейчас.'
                 : 'Начислений к выдаче нет.',
             style: const TextStyle(fontSize: 18),
           ),
