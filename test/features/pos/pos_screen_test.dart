@@ -724,4 +724,48 @@ void main() {
     expect(repository.lastPaidAmount, 15);
     expect(repository.lastChangeAmount, 5);
   });
+
+  testWidgets('typing anywhere on the POS screen goes into the search box', (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    await _pumpPos(tester, repository, _online());
+    FocusManager.instance.primaryFocus?.unfocus(); // e.g. after clicking a button
+    await tester.pump();
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit9);
+    await tester.pump();
+
+    final search = tester.widget<TextField>(find.byType(TextField).first);
+    // The first key lands in search and moves focus there...
+    expect(search.controller!.text, '9');
+    expect(search.focusNode!.hasFocus, isTrue);
+    // ...the rest is ordinary typing into the focused field.
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(text: '9999', selection: TextSelection.collapsed(offset: 4)),
+    );
+    await tester.pump();
+    expect(search.controller!.text, '9999');
+    await tester.pump(const Duration(milliseconds: 400)); // search debounce
+    await tester.pumpAndSettle();
+    expect(repository.searchProductCallCount, greaterThan(0));
+  });
+
+  testWidgets('typing in a row field (qty) stays there, not in search', (WidgetTester tester) async {
+    await _pumpPos(tester, FakePosRepository(), _online());
+    await _scan(tester, '999999');
+    await tester.tap(_rowField('qty'));
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit5);
+    await tester.pump();
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isEmpty);
+  });
+
+  testWidgets('mixed payment: the cash amount starts empty', (WidgetTester tester) async {
+    await _pumpPos(tester, FakePosRepository(), _online());
+    await _scan(tester, '999999');
+    await _openPayment(tester);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Смешанная'));
+    await tester.pumpAndSettle();
+    final amount = tester.widgetList<TextField>(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)));
+    expect(amount.single.controller!.text, isEmpty);
+  });
 }

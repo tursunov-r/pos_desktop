@@ -149,7 +149,47 @@ class _PosScreenState extends State<PosScreen> {
     super.initState();
     widget.shiftController?.addListener(_onShiftChanged);
     _onlineSub = widget.connectivityService.onlineStream.listen((_) => _refreshIsOnline());
+    HardwareKeyboard.instance.addHandler(_routeKeyToSearch);
     _init();
+  }
+
+  /// Typing anywhere on the POS screen goes into the search box: a printable
+  /// key while focus is NOT in some other text field (row qty/price/%) and
+  /// no dialog is open is appended to the search and focus moves there -
+  /// so the cashier (or a barcode scanner) never has to click it first.
+  /// Backspace / Enter are forwarded too once there is search text.
+  bool _routeKeyToSearch(KeyEvent event) {
+    if (!mounted || event is KeyUpEvent) return false;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false; // a dialog/screen is on top
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == _searchFocusNode) return false; // already there - normal typing
+    if (focus?.context?.findAncestorStateOfType<EditableTextState>() != null) return false; // another field
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isControlPressed || keyboard.isAltPressed || keyboard.isMetaPressed) return false;
+
+    final text = _searchController.text;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.backspace) {
+      if (text.isEmpty) return false;
+      _setSearchText(text.substring(0, text.length - 1));
+      return true;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
+      if (text.trim().isEmpty) return false;
+      _searchFocusNode.requestFocus();
+      _onSearchSubmitted(text);
+      return true;
+    }
+    final char = event.character;
+    if (char == null || char.isEmpty || char.codeUnitAt(0) < 0x20 || char.codeUnitAt(0) == 0x7F) return false;
+    _setSearchText(text + char);
+    return true;
+  }
+
+  void _setSearchText(String value) {
+    _searchController.value = TextEditingValue(text: value, selection: TextSelection.collapsed(offset: value.length));
+    _searchFocusNode.requestFocus();
+    _onSearchChanged(value);
   }
 
   void _onShiftChanged() {
@@ -162,6 +202,7 @@ class _PosScreenState extends State<PosScreen> {
   @override
   void dispose() {
     widget.shiftController?.removeListener(_onShiftChanged);
+    HardwareKeyboard.instance.removeHandler(_routeKeyToSearch);
     _onlineSub?.cancel();
     _searchDebounce?.cancel();
     _searchController.dispose();

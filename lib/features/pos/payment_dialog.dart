@@ -71,7 +71,8 @@ class _PaymentDialogState extends State<PaymentDialog> {
   void _select(_Method method) {
     setState(() {
       _method = method;
-      _amountController.text = method == _Method.mixed ? _plain(_total) : '';
+      // Mixed: the cashier types the cash part themselves (nothing prefilled).
+      _amountController.text = '';
     });
     if (method != _Method.card) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _amountFocus.requestFocus());
