@@ -1,5 +1,4 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pos_desktop/core/printer/cp866.dart';
 import 'package:pos_desktop/features/receipt/receipt_data.dart';
 import 'package:pos_desktop/features/receipt/receipt_formatter.dart';
 
@@ -69,7 +68,7 @@ void main() {
     test('includes the receipt number and timestamp', () {
       final lines = buildReceiptLines(data, charsPerLine: 32);
       expect(lines.any((l) => l.contains('1042')), isTrue);
-      expect(lines.any((l) => l.contains('2026-12-09') && l.contains('14:30')), isTrue);
+      expect(lines.any((l) => l.contains('09.12.2026') && l.contains('14:30') && l.contains('Чек №1042')), isTrue);
     });
 
     test('shows the translated payment method', () {
@@ -115,36 +114,72 @@ void main() {
     });
   });
 
-  group('buildReceiptBytes', () {
-    test('ends with the ESC/POS full-cut command', () {
-      final bytes = buildReceiptBytes(data, paperWidthMm: 58);
-      expect(bytes.sublist(bytes.length - 3), [0x1D, 0x56, 0x00]);
-    });
-
-    test('encodes the shop name as CP866, matching encodeCp866 directly', () {
-      final bytes = buildReceiptBytes(data, paperWidthMm: 58);
-      final expectedNameBytes = encodeCp866(data.shopName);
-      // The encoded name must appear somewhere in the byte stream exactly
-      // as encodeCp866 would produce it - proves the formatter doesn't
-      // send raw UTF-8 Cyrillic (which prints as garbage on CP866 printers).
-      final text = bytes.toList();
-      bool containsSubsequence(List<int> haystack, List<int> needle) {
-        for (var i = 0; i <= haystack.length - needle.length; i++) {
-          if (haystack.sublist(i, i + needle.length).toList().toString() == needle.toString()) return true;
-        }
-        return false;
+  group('layout', () {
+    test('every line fits the paper width; long names wrap by words', () {
+      final long = ReceiptData(
+        shopName: 'Domikosha.kz',
+        items: const [
+          ReceiptLine(
+            name: 'Конструктор «Город» большой набор с фигурками',
+            quantity: 2,
+            unitPrice: 2250,
+            originalPrice: 2500,
+            discountPercent: 10,
+          ),
+        ],
+        total: 4500,
+        paymentMethod: 'cash_on_delivery',
+        receiptNumber: 'OFF-7F3A21',
+        timestamp: data.timestamp,
+      );
+      for (final cols in [32, 48]) {
+        final lines = buildReceiptLines(long, charsPerLine: cols);
+        expect(lines.every((l) => l.length <= cols), isTrue, reason: lines.join('\n'));
       }
-
-      expect(containsSubsequence(text, expectedNameBytes), isTrue);
+      final lines = buildReceiptLines(long, charsPerLine: 32);
+      expect(lines, containsAll(['Конструктор «Город» большой', 'набор с фигурками']));
+      expect(lines, contains('  скидка 10% (было 2500.00)'));
+      expect(lines.any((l) => l.startsWith('  2 x 2250.00') && l.endsWith('4500.00')), isTrue);
     });
 
-    test('uses 32 chars/line for 58mm and 48 for 80mm paper (narrower divider on 58mm)', () {
-      final narrow = buildReceiptBytes(data, paperWidthMm: 58);
-      final wide = buildReceiptBytes(data, paperWidthMm: 80);
-      // A divider line of dashes is part of the output; count of '-'
-      // (0x2D) bytes differs because the divider width tracks the paper.
-      int dashCount(List<int> bytes) => bytes.where((b) => b == 0x2D).length;
-      expect(dashCount(wide), greaterThan(dashCount(narrow)));
+    test('wrapText keeps the indent and cuts words longer than a line', () {
+      expect(wrapText('  aaa bbb ccc', 9), ['  aaa bbb', '  ccc']);
+      expect(wrapText('abcdefghij', 4), ['abcd', 'efgh', 'ij']);
     });
   });
+
+  group('buildReceiptBytes (raster)', () {
+    TestWidgetsFlutterBinding.ensureInitialized();
+
+    test('prints the receipt as a GS v 0 image of the printable width, then feeds and cuts', () async {
+      for (final (mm, dots) in [(58, 384), (80, 576)]) {
+        final bytes = await buildReceiptBytes(data, paperWidthMm: mm);
+        expect(bytes.sublist(0, 2), [0x1B, 0x40]);
+        final gs = _indexOf(bytes, [0x1D, 0x76, 0x30, 0x00]);
+        expect(gs, greaterThan(0));
+        expect(bytes[gs + 4] | (bytes[gs + 5] << 8), dots ~/ 8);
+        expect(bytes.sublist(bytes.length - 3), [0x1D, 0x56, 0x00]);
+      }
+    });
+
+    test('the image has black dots (text actually drawn)', () async {
+      final bitmap = await renderReceiptBitmap(data, paperWidthMm: 58);
+      expect(bitmap.width, 384);
+      expect(bitmap.bits.any((b) => b != 0), isTrue);
+    });
+  });
+}
+
+int _indexOf(List<int> hay, List<int> needle) {
+  for (var i = 0; i + needle.length <= hay.length; i++) {
+    var ok = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (hay[i + j] != needle[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
 }

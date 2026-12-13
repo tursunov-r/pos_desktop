@@ -124,7 +124,7 @@ class ReceiptPrinterService {
     );
 
     try {
-      final bytes = buildReceiptBytes(data, paperWidthMm: settings.paperWidthMm);
+      final bytes = await buildReceiptBytes(data, paperWidthMm: settings.paperWidthMm);
       return await _printerBackend.printRaw(settings.printerName, bytes, docName: 'Чек №$receiptNumber');
     } catch (_) {
       return false;
