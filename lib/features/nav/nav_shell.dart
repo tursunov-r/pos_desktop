@@ -226,6 +226,7 @@ class _NavShellState extends State<NavShell> {
           store: _store,
           onSaleCompleted: (offline) =>
               offline ? unawaited(widget.syncEngine.syncNow()) : widget.syncEngine.refreshCatalogSoon(),
+          fetchOrderNumber: (id) => widget.syncEngine.orderIdFor(id),
         );
       case 'inventory_revision':
         // No revision-creation/selection UI exists in this plan (Tasks 17/18

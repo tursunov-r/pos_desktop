@@ -98,6 +98,7 @@ class ReceiptPrinterService {
     required String receiptNumber,
     DateTime? timestamp,
     String? cashierName,
+    String? orderNumber,
   }) async {
     final settings = await loadPrinterSettings();
     if (settings == null) return false;
@@ -123,6 +124,7 @@ class ReceiptPrinterService {
       receiptNumber: receiptNumber,
       timestamp: timestamp ?? DateTime.now(),
       cashierName: cashierName,
+      orderNumber: orderNumber,
     );
 
     try {

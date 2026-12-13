@@ -130,6 +130,23 @@ void main() {
       expect(lines[i + 1], 'Кассир: Людмила');
       expect(buildReceiptLines(data, charsPerLine: 32).any((l) => l.startsWith('Кассир')), isFalse);
     });
+
+    test('order number line only when the server number is known', () {
+      final withOrder = ReceiptData(
+        shopName: 'S',
+        items: data.items,
+        total: data.total,
+        paymentMethod: 'card_terminal',
+        receiptNumber: '12',
+        timestamp: data.timestamp,
+        orderNumber: '4567',
+      );
+      final lines = buildReceiptLines(withOrder, charsPerLine: 32);
+      expect(lines, contains('Заказ №4567'));
+      expect(lines.any((l) => l.contains('Чек №12')), isTrue);
+      expect(lines.any((l) => l.toLowerCase().contains('офлайн')), isFalse);
+      expect(buildReceiptLines(data, charsPerLine: 32).any((l) => l.startsWith('Заказ №')), isFalse);
+    });
   });
 
   group('layout', () {

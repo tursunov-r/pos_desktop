@@ -106,6 +106,34 @@ class SyncEngine {
 
   static const _catalogMaxAge = Duration(minutes: 5);
 
+  /// Server order ids of sales synced in this session (client_action_id ->
+  /// order id) - for the receipt's «Заказ №».
+  final Map<String, int> _orderIds = {};
+
+  /// Sends the queue now and returns the order id the server gave the sale
+  /// [clientActionId] - or null if it didn't get through within [timeout]
+  /// (slow / no connection: the sale stays queued and syncs later anyway).
+  Future<int?> orderIdFor(String clientActionId, {Duration timeout = const Duration(seconds: 4)}) async {
+    final deadline = DateTime.now().add(timeout);
+    // At most two passes: the first may just join a drain that started
+    // before this sale was queued; the second then includes it.
+    for (var pass = 0; pass < 2 && !_orderIds.containsKey(clientActionId); pass++) {
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) break;
+      try {
+        // A drain that started before this sale was queued doesn't include
+        // it - hence the loop (single-flight: each call joins the running one).
+        await syncNow().timeout(left);
+      } on TimeoutException {
+        break;
+      } catch (_) {
+        break;
+      }
+      if (state.value.phase == SyncPhase.offline) break;
+    }
+    return _orderIds[clientActionId];
+  }
+
   final ValueNotifier<SyncState> state = ValueNotifier(const SyncState());
 
   /// Total not-yet-synced actions across all outbox tables.
@@ -399,6 +427,8 @@ class SyncEngine {
           );
           continue;
         }
+        final orderId = (entry['order_id'] as num?)?.toInt();
+        if (orderId != null) _orderIds[id] = orderId;
         final lines = (entry['lines'] as List? ?? const []).cast<Map<String, dynamic>>();
         final needsAttention = lines.any((line) {
           final resultingStock = line['resulting_stock'];

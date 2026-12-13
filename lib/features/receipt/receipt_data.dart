@@ -43,6 +43,7 @@ class ReceiptData {
     required this.receiptNumber,
     required this.timestamp,
     this.cashierName,
+    this.orderNumber,
   });
 
   final String shopName;
@@ -83,6 +84,10 @@ class ReceiptData {
 
   /// Employee who rang up the sale (logged in on the terminal).
   final String? cashierName;
+
+  /// Server order id, when known by print time (a sale synced in the
+  /// background may not have one yet - then the line is left out).
+  final String? orderNumber;
 
   double get subtotal => cartSubtotal ?? items.fold(0, (sum, item) => sum + item.lineTotal);
 }

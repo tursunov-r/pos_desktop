@@ -274,7 +274,7 @@ class FakePosRepository extends PosRepository {
   }
 
   @override
-  Future<void> placeOrderOffline(
+  Future<String> placeOrderOffline(
     Map<String, dynamic> cart, {
     double? paidAmount,
     int? adminId,
@@ -288,6 +288,8 @@ class FakePosRepository extends PosRepository {
     lastCashAmount = cashAmount;
     lastOfflineCart = cart;
     lastPaidAmount = paidAmount;
+    lastChangeAmount = changeAmount;
+    return 'action-$placeOrderOfflineCallCount';
   }
 }
 
@@ -330,6 +332,7 @@ Future<void> _pumpPos(
   String? sellerName,
   LocalStore? store,
   int? adminId,
+  Future<int?> Function(String clientActionId)? fetchOrderNumber,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1400, 900));
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -343,6 +346,7 @@ Future<void> _pumpPos(
         sellerName: sellerName,
         store: store,
         adminId: adminId,
+        fetchOrderNumber: fetchOrderNumber,
       ),
     ),
   );
@@ -430,7 +434,8 @@ void main() {
     expect(repository.lastPrice, isNull);
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(repository.lastPrice, 150);
+    expect(find.text(formatMoney(150)), findsWidgets);
+    expect(repository.lastPrice, isNull); // local order: no server round-trip
 
     // Typing a % recalculates the price from the ORIGINAL price (200), not 150.
     await tester.enterText(_rowField('percent'), '10');
@@ -438,7 +443,6 @@ void main() {
     expect(tester.widget<TextField>(_rowField('price')).controller!.text, '180');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(repository.lastPercent, 10);
     expect(find.text(formatMoney(180)), findsWidgets); // line total + Итого
 
     // Quantity is a field too.
@@ -476,7 +480,7 @@ void main() {
 
     await tester.tap(find.descendant(of: dialog, matching: find.text('Test product')));
     await tester.pumpAndSettle();
-    expect(repository.addToCartCallCount, 1);
+    expect(repository.addToCartCallCount, 0); // into the local order, instantly
     expect(find.textContaining('Добавлено в заказ'), findsOneWidget);
   });
 
@@ -516,8 +520,9 @@ void main() {
 
     await _scan(tester, '999999');
 
-    expect(repository.searchProductCallCount, 1);
-    expect(repository.addToCartCallCount, 1);
+    // Found in the local catalog: no waiting for the server at all.
+    expect(repository.searchProductCallCount, 0);
+    expect(repository.addToCartCallCount, 0);
     expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isEmpty);
     expect(find.text('Test product'), findsOneWidget); // in the order list
   });
@@ -530,8 +535,8 @@ void main() {
     await _scan(tester, '999999');
     await _scan(tester, '999999');
 
-    expect(repository.addToCartCallCount, 1);
-    expect(repository.updateQuantityCallCount, 1);
+    expect(repository.addToCartCallCount, 0);
+    expect(repository.updateQuantityCallCount, 0);
     expect(find.text('Test product'), findsOneWidget);
     expect(find.text('2'), findsOneWidget);
   });
@@ -550,7 +555,8 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Test product');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
-    expect(repository.addToCartCallCount, 1);
+    expect(tester.widget<TextField>(find.byType(TextField).first).controller!.text, isEmpty);
+    expect(tester.widget<TextField>(_rowField('qty')).controller!.text, '1'); // in the order
   });
 
   testWidgets('cash payment needs the received amount, then sends paid amount and change',
@@ -573,7 +579,8 @@ void main() {
     await tester.tap(_confirmButton());
     await tester.pumpAndSettle();
 
-    expect(repository.placeOrderCallCount, 1);
+    // Saved on the terminal and sent in the background - no waiting.
+    expect(repository.placeOrderOfflineCallCount, 1);
     expect(repository.lastPaymentMethod, 'cash_on_delivery');
     expect(repository.lastPaidAmount, 500.0);
     expect(repository.lastChangeAmount, 490.0);
@@ -767,5 +774,28 @@ void main() {
     await tester.pumpAndSettle();
     final amount = tester.widgetList<TextField>(find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)));
     expect(amount.single.controller!.text, isEmpty);
+  });
+
+  testWidgets('online sale: queued instantly, the server order number is fetched in the background',
+      (WidgetTester tester) async {
+    final repository = FakePosRepository();
+    final asked = <String>[];
+    await _pumpPos(tester, repository, _online(), fetchOrderNumber: (id) async {
+      asked.add(id);
+      return 4567;
+    });
+    await _scan(tester, '999999');
+    await _openPayment(tester);
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Картой'));
+    await tester.pumpAndSettle();
+    await tester.tap(_confirmButton());
+    await tester.pumpAndSettle();
+
+    expect(repository.placeOrderCallCount, 0);
+    expect(repository.placeOrderOfflineCallCount, 1);
+    expect(repository.lastPaymentMethod, 'card_terminal');
+    expect(asked, ['action-1']);
+    expect(find.textContaining(RegExp(r'^Чек №\d+ оформлен')), findsOneWidget); // no "офлайн"
+    expect(find.text('Test product'), findsNothing); // order cleared
   });
 }

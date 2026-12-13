@@ -481,6 +481,25 @@ void main() {
     expect(syncEngine.state.value.dataUpdatedAt, isNotNull);
   });
 
+  test('orderIdFor(): sends the queue now and returns the server order id of that sale', () async {
+    await insertOutboxSale('sale-x');
+    adapter.responses['/admin/pos/sync-offline-sales'] = [
+      {'client_action_id': 'sale-x', 'order_id': 4567, 'lines': []},
+    ];
+    connectivitySource.goOnline();
+
+    expect(await syncEngine.orderIdFor('sale-x'), 4567);
+    expect(await db.select(db.outboxSale).get(), isEmpty);
+  });
+
+  test('orderIdFor(): no connection -> null quickly, the sale stays queued', () async {
+    await insertOutboxSale('sale-y');
+    final sw = Stopwatch()..start();
+    expect(await syncEngine.orderIdFor('sale-y'), isNull);
+    expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
+    expect(await db.select(db.outboxSale).get(), hasLength(1));
+  });
+
   test('pendingCount returns the same stream instance on every access', () {
     expect(identical(syncEngine.pendingCount, syncEngine.pendingCount), isTrue);
   });

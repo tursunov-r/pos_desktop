@@ -403,7 +403,8 @@ class PosRepository {
   /// with a fresh idempotency key. Does not touch `ProductCache.currentStock`
   /// — the cache's displayed stock is informational only until a real sync
   /// reconciles it.
-  Future<void> placeOrderOffline(
+  /// Queues a sale locally; returns its client_action_id.
+  Future<String> placeOrderOffline(
     Map<String, dynamic> cart, {
     double? paidAmount,
     int? adminId,
@@ -413,9 +414,10 @@ class PosRepository {
     double changeAmount = 0,
   }) async {
     final db = _db!;
+    final clientActionId = const Uuid().v4();
     await db.into(db.outboxSale).insert(
           OutboxSaleCompanion.insert(
-            clientActionId: const Uuid().v4(),
+            clientActionId: clientActionId,
             payloadJson: jsonEncode({
               'cart': cart,
               'paid_amount': paidAmount,
@@ -428,5 +430,6 @@ class PosRepository {
             adminId: Value(adminId),
           ),
         );
+    return clientActionId;
   }
 }
