@@ -18,6 +18,7 @@ import 'package:pos_desktop/features/auth/login_screen.dart';
 import 'package:pos_desktop/features/auth/pin_entry_screen.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
 import 'package:pos_desktop/core/db/local_store.dart';
+import 'package:pos_desktop/core/diagnostics/app_log.dart';
 import 'package:pos_desktop/features/nav/nav_shell.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
@@ -35,6 +36,8 @@ AppDatabase _openAppDatabase() {
 }
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  AppLog.init();
   runApp(const MyApp());
 }
 

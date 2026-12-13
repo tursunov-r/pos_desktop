@@ -5,6 +5,7 @@
 #include <flutter/flutter_view_controller.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
@@ -23,8 +24,17 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  // After sleep / display change / unlock the GPU may have dropped the
+  // surface Flutter renders into - the app then looks frozen (no repaint,
+  // input seemingly ignored). Re-creates it a few times while the system
+  // settles: nudges the Flutter view's size and forces a redraw.
+  void ScheduleRevive(const wchar_t* reason);
+  void Revive();
+  static void Log(const std::wstring& line);
+
   // The project to run.
   flutter::DartProject project_;
+  int revive_round_ = 0;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;

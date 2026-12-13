@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 
+import '../diagnostics/app_log.dart';
+
 /// The subset of [Connectivity]'s API that [ConnectivityService] needs.
 ///
 /// [Connectivity] itself is a singleton with only a factory constructor and
@@ -85,6 +87,7 @@ class ConnectivityService {
   void reportServerReachable(bool reachable) {
     if (reachable == _serverReachable) return;
     _serverReachable = reachable;
+    AppLog.log(reachable ? 'server reachable' : 'server unreachable');
     if (reachable) {
       _probeTimer?.cancel();
       _probeTimer = null;
