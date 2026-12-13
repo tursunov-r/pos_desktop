@@ -2,6 +2,7 @@ import 'package:dio/dio.dart';
 
 import '../auth/credential_store.dart';
 import '../connectivity/connectivity_service.dart';
+import '../db/local_store.dart';
 
 /// Wraps a [Dio] instance with an interceptor that attaches the current
 /// access token to every request and, on a 401, refreshes it once (via the
@@ -13,7 +14,12 @@ import '../connectivity/connectivity_service.dart';
 /// response means the server is reachable, a connection error/timeout means
 /// it isn't - that's what switches the app between online and offline mode.
 class ApiClient {
-  ApiClient({required Dio dio, required CredentialStore credentialStore, this.connectivityService})
+  ApiClient({
+    required Dio dio,
+    required CredentialStore credentialStore,
+    this.connectivityService,
+    this.responseCache,
+  })
       : _dio = dio,
         _credentialStore = credentialStore {
     _dio.interceptors.add(
@@ -24,6 +30,28 @@ class ApiClient {
   final Dio _dio;
   final CredentialStore _credentialStore;
   final ConnectivityService? connectivityService;
+
+  /// Read-through cache of GET responses (see [get]). Null = no caching.
+  final LocalStore? responseCache;
+
+  /// Reads that screens may show from the local copy while the server is
+  /// unreachable: data the cashier only LOOKS at. Not the cart/orders - those
+  /// have their own offline flow and must fail loudly instead.
+  static final _cacheableGets = [
+    RegExp(r'^/admin/pos/quick-products$'),
+    RegExp(r'^/admin/cash-register/'),
+    RegExp(r'^/admin/dashboard/'),
+    RegExp(r'^/admin/warehouses$'),
+    RegExp(r'^/config$'),
+  ];
+
+  /// Added to a Map body served from [responseCache]: when it was fetched
+  /// (ISO-8601) - screens show "нет связи, данные на ЧЧ:ММ".
+  static const offlineCachedAtKey = '_offline_cached_at';
+
+  /// When [data] came from the local copy, the moment it was fetched.
+  static DateTime? cachedAt(Object? data) =>
+      data is Map && data[offlineCachedAtKey] is String ? DateTime.tryParse(data[offlineCachedAtKey] as String) : null;
 
   static const _refreshPath = '/admin/auth/refresh';
   static const _retriedAfterRefreshKey = 'retriedAfterRefresh';
@@ -162,8 +190,36 @@ class ApiClient {
     }
   }
 
-  Future<Response<T>> get<T>(String path, {Map<String, dynamic>? queryParameters}) =>
-      _dio.get<T>(path, queryParameters: queryParameters);
+  /// GET. For the reads in [_cacheableGets] every successful answer is
+  /// stored locally (per admin + query) and, if the server can't be reached,
+  /// the last stored answer is returned instead of an error - marked with
+  /// [offlineCachedAtKey].
+  Future<Response<T>> get<T>(String path, {Map<String, dynamic>? queryParameters}) async {
+    final cache = responseCache;
+    if (cache == null || !_cacheableGets.any((r) => r.hasMatch(path))) {
+      return _dio.get<T>(path, queryParameters: queryParameters);
+    }
+    final query = queryParameters == null
+        ? ''
+        : (queryParameters.keys.toList()..sort()).map((k) => '$k=${queryParameters[k]}').join('&');
+    final key = 'http.${await _credentialStore.activeAdminId() ?? 0}.$path?$query';
+    try {
+      final response = await _dio.get<T>(path, queryParameters: queryParameters);
+      if (response.data != null) {
+        try {
+          await cache.write(key, {'at': DateTime.now().toUtc().toIso8601String(), 'data': response.data});
+        } catch (_) {}
+      }
+      return response;
+    } on DioException catch (e) {
+      if (!isConnectionFailure(e)) rethrow;
+      final cached = await cache.readMap(key);
+      if (cached == null) rethrow;
+      var data = cached['data'];
+      if (data is Map) data = <String, dynamic>{...data.cast<String, dynamic>(), offlineCachedAtKey: cached['at']};
+      return Response<T>(requestOptions: e.requestOptions, data: data as T, statusCode: 200, extra: {'fromCache': true});
+    }
+  }
 
   Future<Response<T>> post<T>(String path, {dynamic data}) => _dio.post<T>(path, data: data);
 

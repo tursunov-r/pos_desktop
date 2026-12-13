@@ -127,6 +127,12 @@ class _SyncStatusDialogState extends State<SyncStatusDialog> {
                   : 'Последняя успешная синхронизация: ${_dateTime(state.lastSuccessAt!)}',
               style: TextStyle(color: Colors.grey.shade700),
             ),
+            Text(
+              state.dataUpdatedAt == null
+                  ? 'Товары, цены и остатки с сервера в этом сеансе ещё не загружались'
+                  : 'Товары, цены, остатки и отчёты обновлены: ${_dateTime(state.dataUpdatedAt!)}',
+              style: TextStyle(color: Colors.grey.shade700),
+            ),
             if (state.lastError != null && state.phase == SyncPhase.error)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
@@ -135,7 +141,9 @@ class _SyncStatusDialogState extends State<SyncStatusDialog> {
             const SizedBox(height: 8),
             Text(
               'Всё, что сделано без связи, хранится на этом компьютере (и после перезапуска) '
-              'и удаляется отсюда только после того, как сервер это принял.',
+              'и удаляется отсюда только после того, как сервер это принял. '
+              'В обратную сторону касса загружает с сервера товары, цены, остатки склада, '
+              'быстрые товары, кассу и отчёт — с ними можно работать без связи.',
               style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
             ),
             const Divider(height: 24),

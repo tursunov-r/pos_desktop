@@ -187,32 +187,9 @@ class _NavShellState extends State<NavShell> {
           tooltip: 'Сменить сотрудника',
           onPressed: widget.onSwitchEmployee,
         ),
-        IconButton(
-          icon: const Icon(Icons.logout),
-          tooltip: 'Выйти из аккаунта',
-          onPressed: _confirmEndShift,
-        ),
       ],
     );
   }
-
-  Future<void> _confirmEndShift() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Выйти из аккаунта?'),
-        content: const Text('Сессия будет закрыта, понадобится повторный вход. '
-            'Смена при этом не завершается — для этого есть кнопка «Завершить смену».'),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
-          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Выйти')),
-        ],
-      ),
-    );
-    if (confirmed == true) await _logout();
-  }
-
-  Future<void> _logout() => performLogout(widget.authRepository, widget.onLoggedOut);
 
   void _openCashRegister() {
     Navigator.of(context).push(MaterialPageRoute(

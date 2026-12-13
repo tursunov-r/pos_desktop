@@ -340,12 +340,21 @@ class PosRepository {
     final exactMatches = await (db.select(db.productCache)
           ..where((t) => t.code.equals(query)))
         .get();
-    final rows = exactMatches.isNotEmpty
-        ? exactMatches
-        : await (db.select(db.productCache)
-              ..where((t) => t.name.like('%$query%') | t.code.like('%$query%')))
-            .get();
-    return rows.map(_posProductFromCacheRow).toList();
+    if (exactMatches.isNotEmpty) return exactMatches.map(_posProductFromCacheRow).toList();
+    // Filtered in Dart: SQLite's LIKE/lower() only fold ASCII case, and the
+    // names are Cyrillic ("набор" must find "Набор ..."). Every word of the
+    // query must occur in the name or the code.
+    final words = query.toLowerCase().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    if (words.isEmpty) return const [];
+    final rows = await db.select(db.productCache).get();
+    return rows
+        .where((r) {
+          final hay = '${r.name.toLowerCase()} ${r.code.toLowerCase()}';
+          return words.every(hay.contains);
+        })
+        .take(50)
+        .map(_posProductFromCacheRow)
+        .toList();
   }
 
   PosProduct _posProductFromCacheRow(ProductCacheData row) => PosProduct(

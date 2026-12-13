@@ -14,17 +14,27 @@ enum SyncPhase { idle, syncing, offline, error }
 
 @immutable
 class SyncState {
-  const SyncState({this.phase = SyncPhase.idle, this.lastSuccessAt, this.lastError});
+  const SyncState({this.phase = SyncPhase.idle, this.lastSuccessAt, this.lastError, this.dataUpdatedAt});
 
   final SyncPhase phase;
   final DateTime? lastSuccessAt;
   final String? lastError;
 
-  SyncState copyWith({SyncPhase? phase, DateTime? lastSuccessAt, String? lastError, bool clearError = false}) =>
+  /// Last time products/prices/stock/reports were downloaded from the server.
+  final DateTime? dataUpdatedAt;
+
+  SyncState copyWith({
+    SyncPhase? phase,
+    DateTime? lastSuccessAt,
+    String? lastError,
+    bool clearError = false,
+    DateTime? dataUpdatedAt,
+  }) =>
       SyncState(
         phase: phase ?? this.phase,
         lastSuccessAt: lastSuccessAt ?? this.lastSuccessAt,
         lastError: clearError ? null : (lastError ?? this.lastError),
+        dataUpdatedAt: dataUpdatedAt ?? this.dataUpdatedAt,
       );
 }
 
@@ -80,8 +90,19 @@ class SyncEngine {
   Timer? _catalogSoon;
 
   /// Warehouse of the logged-in admin's open shift: its stock cache is kept
-  /// fresh (after every sync, after sales, every few minutes).
-  int? activeWarehouseId;
+  /// fresh (after every sync, after sales, every few minutes). Learning it
+  /// (shift loaded / started / another employee) pulls its stock right away.
+  int? get activeWarehouseId => _activeWarehouseId;
+  int? _activeWarehouseId;
+  set activeWarehouseId(int? id) {
+    if (id == _activeWarehouseId) return;
+    _activeWarehouseId = id;
+    if (id != null) {
+      unawaited(() async {
+        if (await _connectivityService.isOnlineNow()) await refreshCatalog();
+      }());
+    }
+  }
 
   static const _catalogMaxAge = Duration(minutes: 5);
 
@@ -132,29 +153,55 @@ class SyncEngine {
     await _subscription?.cancel();
   }
 
-  /// Syncs right now if the server is reachable. True = nothing is left
-  /// pending afterwards.
+  /// Syncs right now if the server is reachable - sends the queue, then
+  /// downloads fresh data. True = nothing is left pending afterwards.
   Future<bool> syncNow() async {
     if (await _connectivityService.isOnlineNow()) {
-      await _drain();
+      await _drain(); // ends with refreshCatalog() when the server answered
     } else {
       state.value = state.value.copyWith(phase: SyncPhase.offline);
     }
     return await _pendingTotal() == 0;
   }
 
-  /// Re-downloads the offline product catalog and the active warehouse's
-  /// stock, so search shows current numbers (and still works offline).
+  /// The "download" half of the sync: everything the cashier needs to keep
+  /// working when the connection drops later - products + prices (offline
+  /// catalog), the shift warehouse's stock, and the screens' reads (quick
+  /// products, cash register, today's report; kept by [ApiClient]'s
+  /// response cache). Each part is best-effort: a failure leaves that part's
+  /// previous local copy in place.
   Future<void> refreshCatalog({Set<int> extraWarehouses = const {}}) {
     return _catalogRunning ??= () async {
-      try {
-        await _catalogSyncService.refreshProductCatalog();
-        for (final id in {?activeWarehouseId, ...extraWarehouses}) {
-          await _catalogSyncService.refreshWarehouseCatalog(id);
+      var ok = true;
+      Future<void> part(Future<void> Function() load) async {
+        try {
+          await load();
+        } catch (_) {
+          ok = false;
         }
+      }
+
+      await part(_catalogSyncService.refreshProductCatalog);
+      for (final id in {?activeWarehouseId, ...extraWarehouses}) {
+        await part(() => _catalogSyncService.refreshWarehouseCatalog(id));
+      }
+      await part(() => _apiClient.get<dynamic>('/admin/pos/quick-products'));
+      await part(() async {
+        final mine = (await _apiClient.get<dynamic>('/admin/cash-register/mine')).data;
+        if (mine is Map && mine['owner_id'] != null) {
+          await _apiClient.get<dynamic>('/admin/cash-register/${mine['owner_type']}/${mine['owner_id']}');
+        }
+      });
+      if (activeWarehouseId != null) {
+        await part(() => _apiClient.get<dynamic>(
+              '/admin/dashboard/warehouse-finance/$activeWarehouseId',
+              queryParameters: {'period': 'today'},
+            ));
+      }
+      await part(() => _apiClient.get<dynamic>('/config'));
+      if (ok) {
         _lastCatalogAt = DateTime.now();
-      } catch (_) {
-        // Best-effort: stale cache until the next attempt.
+        state.value = state.value.copyWith(dataUpdatedAt: _lastCatalogAt);
       }
     }()
         .whenComplete(() => _catalogRunning = null);

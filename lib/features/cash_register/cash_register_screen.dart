@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/format/money.dart';
+import '../../core/network/api_client.dart';
 import '../shift/shift_repository.dart' show apiErrorMessage;
 import 'cash_register_repository.dart';
 
@@ -52,6 +53,15 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  /// Shown from the local copy (no connection)? Then: when it was fetched.
+  DateTime? _offlineSince() => ApiClient.cachedAt(_registerData) ?? ApiClient.cachedAt(_financeReport);
+
+  static String _stamp(DateTime at) {
+    final t = at.toLocal();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.day)}.${two(t.month)} ${two(t.hour)}:${two(t.minute)}';
   }
 
   Future<void> _load() async {
@@ -230,6 +240,29 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                 padding: const EdgeInsets.all(24),
                 children: [
                   if (_error != null) Text(_error!, style: const TextStyle(color: Colors.red)),
+                  if (_offlineSince() case final at?)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 16),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.orange.shade50,
+                        border: Border.all(color: Colors.orange.shade300),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.cloud_off, color: Colors.orange.shade800),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Нет связи с сервером — показаны сохранённые данные на ${_stamp(at)}. '
+                              'Пересчёт и выдача станут доступны, когда связь вернётся.',
+                              style: TextStyle(color: Colors.orange.shade900),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   if (_financeReport != null) ..._buildFinanceSection(),
                   if (_registerData != null) ...[
                     Text(

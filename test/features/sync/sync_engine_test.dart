@@ -420,7 +420,10 @@ void main() {
 
     expect(await syncEngine.syncNow(), isTrue);
 
-    final paths = adapter.requests.map((r) => r.path).where((p) => !p.contains('catalog')).toList();
+    final paths = adapter.requests
+        .map((r) => r.path)
+        .where((p) => p.startsWith('/admin/shifts/') || p == '/admin/pos/sync-offline-sales')
+        .toList();
     expect(paths, ['/admin/shifts/start', '/admin/pos/sync-offline-sales', '/admin/shifts/end']);
     final start = adapter.requests.first.data as Map<String, dynamic>;
     expect(start['warehouse_id'], 3);
@@ -445,6 +448,37 @@ void main() {
     expect(await db.select(db.outboxSale).get(), hasLength(1));
     expect(await syncEngine.hasPendingShiftEvents(7), isTrue);
     expect(syncEngine.state.value.phase, SyncPhase.offline);
+  });
+
+  test('sync is two-way: after sending it downloads catalog, shift warehouse stock, quick products, '
+      'cash register and today\'s report', () async {
+    adapter.responses['/admin/products/offline-catalog'] = {'products': []};
+    adapter.responses['/admin/warehouses/3/offline-catalog'] = {
+      'products': [
+        {'product_id': 1, 'variant': '', 'system_qty': 7, 'product_name': 'A', 'product_code': 'a'},
+      ],
+    };
+    adapter.responses['/admin/cash-register/mine'] = {'owner_type': 'warehouse', 'owner_id': 3};
+    syncEngine.activeWarehouseId = 3;
+    connectivitySource.goOnline();
+
+    await syncEngine.syncNow();
+    await syncEngine.refreshCatalog(); // join a pull the activeWarehouseId setter may have started
+
+    final paths = adapter.requests.map((r) => r.path).toSet();
+    expect(
+      paths,
+      containsAll([
+        '/admin/products/offline-catalog',
+        '/admin/warehouses/3/offline-catalog',
+        '/admin/pos/quick-products',
+        '/admin/cash-register/mine',
+        '/admin/cash-register/warehouse/3',
+        '/admin/dashboard/warehouse-finance/3',
+      ]),
+    );
+    expect((await db.select(db.warehouseStockCache).get()).single.systemQty, 7);
+    expect(syncEngine.state.value.dataUpdatedAt, isNotNull);
   });
 
   test('pendingCount returns the same stream instance on every access', () {

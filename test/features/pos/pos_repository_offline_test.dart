@@ -188,4 +188,23 @@ void main() {
     expect(out[1].inStockVariants.map((v) => (v.type, v.qty)), [('S', 4), ('M', 5)]);
     expect(out[2].currentStock, 12); // not in the warehouse cache: as given
   });
+
+  test('searchProductOffline(): Cyrillic, case-insensitive, every word must match', () async {
+    for (final (id, name) in [(1, 'Набор кубиков АБВ'), (2, 'Набор фломастеров'), (3, 'Мяч резиновый')]) {
+      await db.into(db.productCache).insert(ProductCacheCompanion.insert(
+            productId: Value(id),
+            code: 'C$id',
+            name: name,
+            unitPrice: 100,
+            currentStock: 1,
+            tax: 0,
+            taxModel: 'exclude',
+            updatedAt: DateTime.utc(2026, 1, 1),
+          ));
+    }
+    expect((await repository.searchProductOffline('набор')).map((p) => p.id), [1, 2]);
+    expect((await repository.searchProductOffline('НАБОР абв')).map((p) => p.id), [1]);
+    expect((await repository.searchProductOffline('мЯч')).map((p) => p.id), [3]);
+    expect(await repository.searchProductOffline('самокат'), isEmpty);
+  });
 }

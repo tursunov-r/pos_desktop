@@ -17,6 +17,7 @@ import 'package:pos_desktop/features/auth/account_picker_screen.dart';
 import 'package:pos_desktop/features/auth/login_screen.dart';
 import 'package:pos_desktop/features/auth/pin_entry_screen.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
+import 'package:pos_desktop/core/db/local_store.dart';
 import 'package:pos_desktop/features/nav/nav_shell.dart';
 import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
@@ -56,8 +57,12 @@ class _MyAppState extends State<MyApp> {
     sendTimeout: const Duration(seconds: 20),
     receiveTimeout: const Duration(seconds: 20),
   ));
-  late final ApiClient _apiClient =
-      ApiClient(dio: _dio, credentialStore: _credentialStore, connectivityService: _connectivityService);
+  late final ApiClient _apiClient = ApiClient(
+    dio: _dio,
+    credentialStore: _credentialStore,
+    connectivityService: _connectivityService,
+    responseCache: LocalStore(_db),
+  );
   late final AuthRepository _authRepository =
       AuthRepository(dio: _dio, credentialStore: _credentialStore);
   late final AppDatabase _db = _openAppDatabase();
