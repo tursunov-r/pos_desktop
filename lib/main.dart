@@ -17,6 +17,7 @@ import 'package:pos_desktop/features/auth/account_picker_screen.dart';
 import 'package:pos_desktop/features/auth/login_screen.dart';
 import 'package:pos_desktop/features/auth/pin_entry_screen.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
+import 'package:pos_desktop/core/config/app_config.dart';
 import 'package:pos_desktop/core/db/local_store.dart';
 import 'package:pos_desktop/core/diagnostics/app_log.dart';
 import 'package:pos_desktop/features/nav/nav_shell.dart';
@@ -24,13 +25,13 @@ import 'package:pos_desktop/features/receipt/receipt_printer_service.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
 import 'package:pos_desktop/theme.dart';
 
-// The real production API - same backend as admin_mobile.
-const _apiBaseUrl = 'https://api.domikosha.kz/api/v1';
+// Production API by default; a test build passes API_BASE_URL (app_config).
+const _apiBaseUrl = apiBaseUrl;
 
 AppDatabase _openAppDatabase() {
   final executor = LazyDatabase(() async {
     final dir = await getApplicationDocumentsDirectory();
-    return NativeDatabase(File('${dir.path}/pos_desktop.sqlite'));
+    return NativeDatabase(File('${dir.path}/$storagePrefix.sqlite'));
   });
   return AppDatabase(executor);
 }
@@ -197,8 +198,18 @@ class _MyAppState extends State<MyApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Domikosha POS',
+      title: isTestBuild ? 'Domikosha POS — ТЕСТ' : 'Domikosha POS',
       theme: buildAppTheme(),
+      // A test build is marked on every screen so it's never mistaken for
+      // the real cash register.
+      builder: isTestBuild
+          ? (context, child) => Banner(
+                message: 'ТЕСТ',
+                location: BannerLocation.topEnd,
+                color: Colors.deepOrange,
+                child: child ?? const SizedBox.shrink(),
+              )
+          : null,
       home: _buildHome(),
     );
   }

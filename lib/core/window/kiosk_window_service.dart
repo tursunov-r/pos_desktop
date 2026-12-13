@@ -5,6 +5,8 @@ import 'dart:io';
 // (ensureInitialized/setFullScreen/focus/destroy).
 import 'package:window_manager/legacy.dart';
 
+import '../config/app_config.dart';
+
 /// Kiosk mode: the window opens fullscreen (no title bar / taskbar). Alt+F4
 /// still closes the app on purpose - the operator must be able to get out
 /// without the in-app flow. Nothing is lost: offline data lives in the local
@@ -22,7 +24,12 @@ class KioskWindowService {
   bool get _isSupportedPlatform => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
   Future<void> enterKioskMode() async {
-    if (!_isSupportedPlatform || !kioskEnabled) return;
+    if (!_isSupportedPlatform) return;
+    if (isTestBuild) {
+      await windowManager.ensureInitialized();
+      await windowManager.setTitle('Domikosha POS — ТЕСТ ($apiBaseUrl)');
+    }
+    if (!kioskEnabled) return;
     await windowManager.ensureInitialized();
     await windowManager.setFullScreen(true);
     await windowManager.focus();

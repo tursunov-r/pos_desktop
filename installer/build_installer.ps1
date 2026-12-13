@@ -1,11 +1,21 @@
 # Builds the kiosk release and packs it into build\installer\DomikoshaPOS-Setup-<version>.exe
+#
+# Test build (windowed, own install/data, points at a test backend):
+#   powershell -File installer\build_installer.ps1 -ApiBaseUrl http://192.168.0.13:8001/api/v1
+#   -> build\installer\DomikoshaPOS-TEST-Setup-<version>.exe
+param([string]$ApiBaseUrl = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 $version = ((Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value)
 
-flutter build windows --release   # KIOSK=true by default
+$isTest = $ApiBaseUrl -ne ''
+if ($isTest) {
+    flutter build windows --release "--dart-define=API_BASE_URL=$ApiBaseUrl" --dart-define=KIOSK=false
+} else {
+    flutter build windows --release   # KIOSK=true by default
+}
 if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
 
 # x64 Visual C++ runtime next to the exe (this script runs as 64-bit PowerShell,
@@ -18,5 +28,7 @@ foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup 6 not found (winget install JRSoftware.InnoSetup)' }
-& $iscc "/DAppVersion=$version" (Join-Path $PSScriptRoot 'pos_desktop.iss')
+$defines = @("/DAppVersion=$version")
+if ($isTest) { $defines += '/DTest' }
+& $iscc @defines (Join-Path $PSScriptRoot 'pos_desktop.iss')
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }

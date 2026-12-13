@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:argon2/argon2.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../config/app_config.dart';
 
 /// The subset of [FlutterSecureStorage]'s API that [CredentialStore] needs.
 ///
@@ -72,19 +73,19 @@ class CredentialStore {
   final int iterations;
   final int memoryPowerOf2;
 
-  static const _adminIdKey = 'pos_desktop.credential.admin_id';
-  static const _passwordHashKey = 'pos_desktop.credential.password_hash';
-  static const _saltKey = 'pos_desktop.credential.salt';
-  static const _permissionsKey = 'pos_desktop.credential.permissions';
-  static const _refreshTokenKey = 'pos_desktop.credential.refresh_token';
+  static const _adminIdKey = '$storagePrefix.credential.admin_id';
+  static const _passwordHashKey = '$storagePrefix.credential.password_hash';
+  static const _saltKey = '$storagePrefix.credential.salt';
+  static const _permissionsKey = '$storagePrefix.credential.permissions';
+  static const _refreshTokenKey = '$storagePrefix.credential.refresh_token';
 
   // Per-admin entries: several employees share one terminal, and each one's
   // offline-queued sales/shift events must later be replayed with THEIR own
   // session - so every admin keeps their own refresh token, profile (for an
   // offline login) and PIN hash (for an offline PIN login).
-  static String _adminRefreshTokenKey(int adminId) => 'pos_desktop.admin.$adminId.refresh_token';
-  static String _adminProfileKey(int adminId) => 'pos_desktop.admin.$adminId.profile';
-  static String _adminPinKey(int adminId) => 'pos_desktop.admin.$adminId.pin';
+  static String _adminRefreshTokenKey(int adminId) => '$storagePrefix.admin.$adminId.refresh_token';
+  static String _adminProfileKey(int adminId) => '$storagePrefix.admin.$adminId.profile';
+  static String _adminPinKey(int adminId) => '$storagePrefix.admin.$adminId.pin';
 
   Future<void> saveAfterOnlineLogin({
     required int adminId,

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'credential_store.dart';
+import '../config/app_config.dart';
 
 /// Just enough to render a name/avatar tile in the startup account picker -
 /// never a credential. Remembered after every successful login (password or
@@ -32,7 +33,7 @@ class AccountDirectory {
 
   final SecureStorageLike _storage;
 
-  static const _key = 'pos_desktop.account_directory';
+  static const _key = '$storagePrefix.account_directory';
 
   Future<List<CachedAccount>> list() async {
     final raw = await _storage.read(key: _key);

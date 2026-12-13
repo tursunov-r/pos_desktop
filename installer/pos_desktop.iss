@@ -2,7 +2,16 @@
 ; Build:  powershell -File installer\build_installer.ps1
 ; Output: build\installer\DomikoshaPOS-Setup-<version>.exe
 
-#define AppName "Domikosha POS"
+; /DTest = test build: installs next to production (own id, folder, name).
+#ifdef Test
+  #define AppName "Domikosha POS ТЕСТ"
+  #define AppIdGuid "6F1B8E52-3C1D-4E7A-9B0A-D0A1C0FFEE02"
+  #define FilePrefix "DomikoshaPOS-TEST-Setup-"
+#else
+  #define AppName "Domikosha POS"
+  #define AppIdGuid "6F1B8E52-3C1D-4E7A-9B0A-D0A1C0FFEE01"
+  #define FilePrefix "DomikoshaPOS-Setup-"
+#endif
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
@@ -11,15 +20,15 @@
 
 [Setup]
 ; Fixed id: a newer installer upgrades the existing install in place.
-AppId={{6F1B8E52-3C1D-4E7A-9B0A-D0A1C0FFEE01}
+AppId={{{#AppIdGuid}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=Domikosha
-DefaultDirName={autopf}\Domikosha POS
+DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 OutputDir=..\build\installer
-OutputBaseFilename=DomikoshaPOS-Setup-{#AppVersion}
+OutputBaseFilename={#FilePrefix}{#AppVersion}
 SetupIconFile=..\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 ArchitecturesAllowed=x64compatible
@@ -36,7 +45,9 @@ RestartApplications=no
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Tasks]
+#ifndef Test
 Name: "autostart"; Description: "Запускать кассу автоматически при входе в Windows"; GroupDescription: "Режим киоска:"
+#endif
 Name: "desktopicon"; Description: "Ярлык на рабочем столе"; GroupDescription: "Ярлыки:"
 
 [Files]
@@ -49,7 +60,9 @@ Source: "{#Release}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\Удалить {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+#ifndef Test
 Name: "{commonstartup}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: autostart
+#endif
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Запустить кассу"; Flags: nowait postinstall skipifsilent
