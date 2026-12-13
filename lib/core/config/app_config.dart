@@ -2,7 +2,7 @@
 ///
 /// Production build: no defines. Test build (separate install, own local
 /// data, never mixes with production):
-///   flutter build windows --dart-define=API_BASE_URL=http://192.168.0.13:8001/api/v1
+///   flutter build windows --dart-define=API_BASE_URL=http://192.168.0.14:8001/api/v1
 const String productionApiBaseUrl = 'https://api.domikosha.kz/api/v1';
 
 const String apiBaseUrl = String.fromEnvironment('API_BASE_URL', defaultValue: productionApiBaseUrl);

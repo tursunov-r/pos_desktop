@@ -1,7 +1,7 @@
 # Builds the kiosk release and packs it into build\installer\DomikoshaPOS-Setup-<version>.exe
 #
 # Test build (windowed, own install/data, points at a test backend):
-#   powershell -File installer\build_installer.ps1 -ApiBaseUrl http://192.168.0.13:8001/api/v1
+#   powershell -File installer\build_installer.ps1 -ApiBaseUrl http://192.168.0.14:8001/api/v1
 #   -> build\installer\DomikoshaPOS-TEST-Setup-<version>.exe
 param([string]$ApiBaseUrl = '')
 $ErrorActionPreference = 'Stop'
