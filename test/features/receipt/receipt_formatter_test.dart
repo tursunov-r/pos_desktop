@@ -114,6 +114,24 @@ void main() {
     });
   });
 
+  group('cashier', () {
+    test('prints the cashier under the receipt number, only when known', () {
+      final withCashier = ReceiptData(
+        shopName: 'S',
+        items: data.items,
+        total: data.total,
+        paymentMethod: 'card_terminal',
+        receiptNumber: '7',
+        timestamp: data.timestamp,
+        cashierName: 'Людмила',
+      );
+      final lines = buildReceiptLines(withCashier, charsPerLine: 32);
+      final i = lines.indexWhere((l) => l.contains('Чек №7'));
+      expect(lines[i + 1], 'Кассир: Людмила');
+      expect(buildReceiptLines(data, charsPerLine: 32).any((l) => l.startsWith('Кассир')), isFalse);
+    });
+  });
+
   group('layout', () {
     test('every line fits the paper width; long names wrap by words', () {
       final long = ReceiptData(

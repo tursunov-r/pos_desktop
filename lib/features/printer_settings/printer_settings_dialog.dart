@@ -89,6 +89,7 @@ class _PrinterSettingsDialogState extends State<PrinterSettingsDialog> {
         paidAmount: 2000,
         changeAmount: 150,
         receiptNumber: 'ПРОБА',
+        cashierName: 'Иванова Анна',
       );
       if (!mounted) return;
       setState(() => _testMessage = ok

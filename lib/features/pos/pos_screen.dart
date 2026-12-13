@@ -916,6 +916,7 @@ class _PosScreenState extends State<PosScreen> {
       paidAmount: num_(order, 'paid_amount') ?? payment.paidAmount,
       changeAmount: change > 0 ? change : null,
       receiptNumber: receiptNumber,
+      cashierName: widget.sellerName,
       // The backend sends a naive UTC datetime ("2026-12-12 11:34:06", no
       // "Z") - mark it UTC, then convert to the device's local time. An
       // offline sale has no server order yet, so it keeps DateTime.now().

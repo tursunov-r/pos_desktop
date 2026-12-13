@@ -42,6 +42,7 @@ class ReceiptData {
     this.changeAmount,
     required this.receiptNumber,
     required this.timestamp,
+    this.cashierName,
   });
 
   final String shopName;
@@ -79,6 +80,9 @@ class ReceiptData {
   /// an offline sale not yet synced (there's no server order id yet).
   final String receiptNumber;
   final DateTime timestamp;
+
+  /// Employee who rang up the sale (logged in on the terminal).
+  final String? cashierName;
 
   double get subtotal => cartSubtotal ?? items.fold(0, (sum, item) => sum + item.lineTotal);
 }

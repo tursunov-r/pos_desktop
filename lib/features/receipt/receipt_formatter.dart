@@ -36,6 +36,8 @@ List<String> buildReceiptLines(ReceiptData data, {required int charsPerLine}) {
   String two(int v) => v.toString().padLeft(2, '0');
   final stamp = '${two(t.day)}.${two(t.month)}.${t.year} ${two(t.hour)}:${two(t.minute)}';
   lines.add(row(stamp, 'Чек №${data.receiptNumber}'));
+  final cashier = data.cashierName?.trim();
+  if (cashier != null && cashier.isNotEmpty) lines.addAll(wrapText('Кассир: $cashier', charsPerLine));
   lines.add(divider);
 
   for (final item in data.items) {
