@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:pos_desktop/core/auth/auth_repository.dart';
+import 'package:pos_desktop/core/config/app_config.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/db/app_database.dart';
 import 'package:pos_desktop/core/nav/nav_config.dart';
@@ -165,7 +166,13 @@ class _NavShellState extends State<NavShell> {
 
   AppBar _buildAppBar() {
     return AppBar(
-      title: const Text('POS'),
+      title: Row(
+        children: [
+          const Text('POS'),
+          const SizedBox(width: 10),
+          Text(appVersionLabel, style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+        ],
+      ),
       actions: [
         IconButton(
           icon: const Icon(Icons.assignment_return),

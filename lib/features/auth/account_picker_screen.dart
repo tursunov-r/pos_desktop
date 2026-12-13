@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/auth/account_directory.dart';
+import '../../core/config/app_config.dart';
 import '../../theme.dart';
 
 /// Startup/shift-change screen: pick who you are from everyone who has ever
@@ -33,7 +34,9 @@ class AccountPickerScreen extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Image.asset('assets/logo.png', width: 72),
-                const SizedBox(height: 16),
+                const SizedBox(height: 4),
+                Text(appVersionLabel, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                const SizedBox(height: 12),
                 const Text('Кто работает?', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 32),
                 Wrap(

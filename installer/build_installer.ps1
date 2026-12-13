@@ -12,9 +12,9 @@ $version = ((Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').
 
 $isTest = $ApiBaseUrl -ne ''
 if ($isTest) {
-    flutter build windows --release "--dart-define=API_BASE_URL=$ApiBaseUrl" --dart-define=KIOSK=false
+    flutter build windows --release "--dart-define=API_BASE_URL=$ApiBaseUrl" --dart-define=KIOSK=false "--dart-define=APP_VERSION=$version"
 } else {
-    flutter build windows --release   # KIOSK=true by default
+    flutter build windows --release "--dart-define=APP_VERSION=$version"   # KIOSK=true by default
 }
 if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
 

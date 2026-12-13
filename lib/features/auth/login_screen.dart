@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/auth/auth_repository.dart';
+import '../../core/config/app_config.dart';
 
 /// Email/password login gate. On success hands the [LoginResult] to
 /// [onLoginSuccess] so `main.dart` can wire the access token and start the
@@ -78,7 +79,11 @@ class _LoginScreenState extends State<LoginScreen> {
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Center(child: Image.asset('assets/logo.png', width: 64)),
-                      const SizedBox(height: 24),
+                      const SizedBox(height: 4),
+                      Center(
+                        child: Text(appVersionLabel, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                      ),
+                      const SizedBox(height: 20),
                       TextField(
                         controller: _emailController,
                         decoration: const InputDecoration(
