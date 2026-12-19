@@ -7,8 +7,11 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/connectivity/connectivity_service.dart';
 import '../../core/db/app_database.dart';
+import '../../core/db/local_store.dart';
 import '../../core/network/api_client.dart';
 import '../catalog/catalog_sync_service.dart';
+import '../shift/offline_payout.dart';
+import '../shift/shift_repository.dart';
 
 enum SyncPhase { idle, syncing, offline, error }
 
@@ -81,6 +84,8 @@ class SyncEngine {
   final AppDatabase _db;
   final CatalogSyncService _catalogSyncService;
   final Duration retryInterval;
+
+  late final OfflinePayoutStore _payoutStore = OfflinePayoutStore(LocalStore(_db));
 
   StreamSubscription<bool>? _subscription;
   Timer? _retryTimer;
@@ -243,12 +248,14 @@ class SyncEngine {
 
   // ------------------------------------------------------------ queueing
 
-  /// Records a shift start/end that couldn't reach the server.
+  /// Records a shift start/end (or an offline payout - 'finish', with the
+  /// estimate as [payload]) that couldn't reach the server.
   Future<void> enqueueShiftEvent({
     required int adminId,
     required String type,
     int? warehouseId,
     DateTime? occurredAt,
+    Map<String, dynamic>? payload,
   }) async {
     await _db.into(_db.outboxShiftEvent).insert(
           OutboxShiftEventCompanion.insert(
@@ -257,6 +264,7 @@ class SyncEngine {
             type: type,
             warehouseId: Value(warehouseId),
             occurredAt: occurredAt ?? DateTime.now(),
+            payloadJson: Value(payload == null ? null : jsonEncode(payload)),
           ),
         );
   }
@@ -288,7 +296,11 @@ class SyncEngine {
       for (final e in shifts)
         PendingItem(
           kind: 'shift',
-          title: e.type == 'start' ? 'Начало смены' : 'Завершение смены',
+          title: switch (e.type) {
+            'start' => 'Начало смены',
+            'finish' => 'Выплата зарплаты',
+            _ => 'Завершение смены',
+          },
           at: e.occurredAt,
           adminId: e.adminId,
           error: e.lastError,
@@ -358,7 +370,7 @@ class SyncEngine {
     for (final adminId in adminIds) {
       final timeline = <(DateTime, int, Object)>[
         for (final e in shifts.where((e) => e.adminId == adminId))
-          (e.occurredAt, e.type == 'start' ? 0 : 2, e),
+          (e.occurredAt, switch (e.type) { 'start' => 0, 'end' => 2, _ => 3 }, e),
         for (final s in sales.where((s) => s.adminId == adminId)) (s.createdAt, 1, s),
       ]..sort((a, b) {
           final byTime = a.$1.compareTo(b.$1);
@@ -413,6 +425,8 @@ class SyncEngine {
 
     final now = DateTime.now();
     var allOk = true;
+    final byId = {for (final r in rows) r.clientActionId: r};
+    final accepted = <({double amount, DateTime createdAt})>[];
     await _db.batch((batch) {
       for (final entry in responseList.cast<Map<String, dynamic>>()) {
         final id = entry['client_action_id'] as String?;
@@ -429,6 +443,8 @@ class SyncEngine {
         }
         final orderId = (entry['order_id'] as num?)?.toInt();
         if (orderId != null) _orderIds[id] = orderId;
+        final row = byId[id];
+        if (row != null) accepted.add((amount: saleAmount(row.payloadJson), createdAt: row.createdAt));
         final lines = (entry['lines'] as List? ?? const []).cast<Map<String, dynamic>>();
         final needsAttention = lines.any((line) {
           final resultingStock = line['resulting_stock'];
@@ -452,7 +468,33 @@ class SyncEngine {
         }
       }
     });
+    // Now counted by the server, but not yet in the last shift figures the
+    // offline payout starts from.
+    if (adminId != null) await _payoutStore.recordSyncedSales(adminId, accepted, now);
     return allOk;
+  }
+
+  /// Order amount of a queued sale (lines' price x quantity).
+  static double saleAmount(String payloadJson) {
+    try {
+      final payload = jsonDecode(payloadJson) as Map<String, dynamic>;
+      final items = ((payload['cart'] as Map)['items'] as List).cast<Map<String, dynamic>>();
+      return items.fold<double>(
+        0,
+        (s, i) => s + ((i['unit_price'] as num?)?.toDouble() ?? 0) * ((i['quantity'] as num?)?.toInt() ?? 0),
+      );
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Unsynced sales of [adminId] made on the UTC day of [day].
+  Future<double> unsyncedSalesTotal(int adminId, DateTime day) async {
+    final rows = await (_db.select(_db.outboxSale)
+          ..where((t) => t.syncedAt.isNull() & t.adminId.equals(adminId)))
+        .get();
+    final key = utcDay(day);
+    return rows.where((r) => utcDay(r.createdAt) == key).fold<double>(0, (s, r) => s + saleAmount(r.payloadJson));
   }
 
   Future<void> _markSalesError(List<OutboxSaleData> rows, String message) async {
@@ -470,6 +512,7 @@ class SyncEngine {
   /// null = server unreachable; true = applied (or already in that state on
   /// the server); false = rejected.
   Future<bool?> _sendShiftEvent(OutboxShiftEventData event, List<String> errors) async {
+    if (event.type == 'finish') return _sendFinish(event, errors);
     final isStart = event.type == 'start';
     try {
       await _apiClient.requestAs<dynamic>(
@@ -504,6 +547,48 @@ class SyncEngine {
       await (_db.update(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId)))
           .write(OutboxShiftEventCompanion(lastError: Value(message)));
       return false;
+    }
+    await _deleteShiftEvent(event);
+    return true;
+  }
+
+  /// An offline payout: `finish-work` with the terminal's estimate, so the
+  /// server can flag a mismatch (docs 14.4). What the server returns is the
+  /// real payout; a different total is kept to tell the cashier.
+  Future<bool?> _sendFinish(OutboxShiftEventData event, List<String> errors) async {
+    OfflinePayoutEstimate? estimate;
+    try {
+      estimate = OfflinePayoutEstimate.fromJson((jsonDecode(event.payloadJson ?? '{}') as Map).cast<String, dynamic>());
+    } catch (_) {}
+    ShiftPayout actual;
+    try {
+      final response = await _apiClient.requestAs<dynamic>(
+        event.adminId,
+        'POST',
+        '/admin/shifts/finish-work',
+        data: ShiftRepository.finishWorkBody(estimate),
+      );
+      final data = response.data;
+      actual = ShiftPayout.fromJson(data is Map ? data.cast<String, dynamic>() : const {});
+    } catch (e) {
+      if (ApiClient.isConnectionFailure(e)) return null;
+      final message = _errorText(e, 'Сервер не принял выплату зарплаты');
+      errors.add(message);
+      await (_db.update(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId)))
+          .write(OutboxShiftEventCompanion(lastError: Value(message)));
+      return false;
+    }
+    if (estimate != null) {
+      // Local "paid today" was booked with the estimate - correct it.
+      await _payoutStore.addPaid(
+        event.adminId,
+        estimate.computedAt,
+        wage: actual.wageAmount - estimate.wageAmount,
+        commission: actual.commissionAmount - estimate.commissionAmount,
+      );
+      if ((actual.totalAmount - estimate.totalAmount).abs() > 0.01) {
+        await _payoutStore.addCorrection(event.adminId, estimate, actual.totalAmount, DateTime.now());
+      }
     }
     await _deleteShiftEvent(event);
     return true;

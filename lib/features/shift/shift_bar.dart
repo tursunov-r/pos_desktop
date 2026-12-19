@@ -8,6 +8,7 @@ import '../../core/format/money.dart';
 import '../../core/network/api_client.dart';
 import '../receipt/receipt_printer_service.dart';
 import '../sync/sync_engine.dart';
+import 'offline_payout.dart';
 import 'payout_dialog.dart';
 import 'shift_repository.dart';
 
@@ -41,6 +42,20 @@ class ShiftController extends ChangeNotifier {
   bool _local = false;
   String? _error;
   ShiftPayout? _pendingPayout;
+  List<PayoutCorrection> _corrections = const [];
+  DateTime? _wageInfoAt;
+
+  late final OfflinePayoutStore? _payoutStore = store == null ? null : OfflinePayoutStore(store!);
+
+  /// Offline payouts the server has since settled with a different total -
+  /// shown to the cashier once, then cleared by [takeCorrections].
+  List<PayoutCorrection> get corrections => _corrections;
+
+  List<PayoutCorrection> takeCorrections() {
+    final list = _corrections;
+    _corrections = const [];
+    return list;
+  }
 
   ShiftStatus get status => _status;
   bool get loaded => _loaded;
@@ -79,11 +94,13 @@ class ShiftController extends ChangeNotifier {
     final pending = await _hasPendingShiftEvents();
     if (!pending && await _online()) {
       try {
+        final fetchedAt = DateTime.now();
         _status = await repository.status();
         _hasStatus = true;
         _local = false;
         _error = null;
         await _saveSnapshot(_status);
+        await _cacheWageInfo(fetchedAt);
         if (_status.open) {
           _pendingPayout = null;
         } else {
@@ -107,8 +124,101 @@ class ShiftController extends ChangeNotifier {
       }
     }
     await _loadSnapshot();
+    if (_payoutStore != null) _corrections = [..._corrections, ...await _payoutStore.takeCorrections(adminId!)];
     _loaded = true;
     notifyListeners();
+  }
+
+  /// Keeps locally what an offline payout needs (docs 14.4): today's server
+  /// figures, the wage settings, the commission scale, shift starts.
+  Future<void> _cacheWageInfo(DateTime fetchedAt) async {
+    final payoutStore = _payoutStore;
+    if (payoutStore == null || adminId == null) return;
+    final id = adminId!;
+    try {
+      await payoutStore.saveServerFigures(id, _status, fetchedAt);
+      await payoutStore.pruneSyncedSales(id, fetchedAt);
+      if (_status.open && _status.startedAt != null) await payoutStore.recordShiftStart(id, _status.startedAt!);
+      if (_status.wageSettings != null) await payoutStore.saveSettings(id, _status.wageSettings!);
+      _corrections = [..._corrections, ...await payoutStore.takeCorrections(id)];
+    } catch (_) {}
+    // Profile / commission scale change rarely: at most every 30 minutes.
+    if (_wageInfoAt != null && DateTime.now().difference(_wageInfoAt!) < const Duration(minutes: 30)) return;
+    _wageInfoAt = DateTime.now();
+    try {
+      final settings = WageSettings.fromServer(await repository.profile());
+      if (settings != null && _status.wageSettings == null) await payoutStore.saveSettings(id, settings);
+    } catch (_) {}
+    try {
+      final tiers = CommissionTier.listFromServer(await repository.commissionTiers(id));
+      if (tiers != null) await payoutStore.saveTiers(id, tiers);
+    } catch (_) {
+      // Often forbidden for a cashier - the last known percent is used then.
+    }
+  }
+
+  /// The payout computed on this terminal, for when the server can't be
+  /// reached (docs 14.4). [shiftStartedAt]/[shiftSettings] describe the
+  /// shift being closed (read them BEFORE ending it). Null without offline
+  /// support.
+  Future<OfflinePayoutEstimate?> estimateOfflinePayout({
+    DateTime? shiftStartedAt,
+    WageSettings? shiftSettings,
+    DateTime? now,
+  }) async {
+    final payoutStore = _payoutStore;
+    if (payoutStore == null || syncEngine == null || adminId == null) return null;
+    final id = adminId!;
+    final at = (now ?? DateTime.now()).toUtc();
+    final today = utcDay(at);
+    final server = await payoutStore.serverFigures(id);
+    final serverToday = server != null && utcDay(server.fetchedAt) == today;
+
+    final sales = (serverToday ? server.todaySales : 0) +
+        await syncEngine!.unsyncedSalesTotal(id, at) +
+        await payoutStore.syncedSalesAfter(id, serverToday ? server.fetchedAt : null, at);
+    final paid = await payoutStore.paidOn(id, at);
+    final first = shiftStartedAt == null || await payoutStore.isFirstShiftOfDay(id, shiftStartedAt);
+
+    return computeOfflinePayout(
+      now: at,
+      shiftStartedAt: shiftStartedAt?.toUtc(),
+      firstShiftToday: first,
+      settings: shiftSettings ?? await payoutStore.settings(id),
+      fallbackWage: serverToday ? server.todayWage : 0,
+      todaySales: sales,
+      tiers: await payoutStore.tiers(id),
+      fallbackPercent: serverToday ? server.percent : (server?.percent ?? 0),
+      paidWage: paid.wage,
+      paidCommission: paid.commission,
+    );
+  }
+
+  /// Hands out an offline payout: queued as `finish-work` with the estimate
+  /// (after the shift's end), booked as paid today locally.
+  Future<void> payOutOffline(OfflinePayoutEstimate estimate) async {
+    if (!_offlineCapable) throw StateError('Нет связи с сервером');
+    await syncEngine!.enqueueShiftEvent(
+      adminId: adminId!,
+      type: 'finish',
+      occurredAt: DateTime.now(),
+      payload: estimate.toJson(),
+    );
+    await _payoutStore!.addPaid(adminId!, estimate.computedAt,
+        wage: estimate.wageAmount, commission: estimate.commissionAmount);
+    _pendingPayout = null;
+    notifyListeners();
+    unawaited(_syncInBackground());
+  }
+
+  /// Online payout (`finish-work`); booked as paid today locally too.
+  Future<ShiftPayout> finishWork() async {
+    final result = await repository.finishWork();
+    if (_payoutStore != null && adminId != null) {
+      await _payoutStore.addPaid(adminId!, DateTime.now(), wage: result.wageAmount, commission: result.commissionAmount);
+    }
+    await refresh();
+    return result;
   }
 
   Future<void> _loadSnapshot() async {
@@ -158,6 +268,7 @@ class ShiftController extends ChangeNotifier {
     if (!_offlineCapable) throw StateError('Нет связи с сервером');
     final now = DateTime.now();
     await syncEngine!.enqueueShiftEvent(adminId: adminId!, type: 'start', warehouseId: warehouseId, occurredAt: now);
+    await _payoutStore?.recordShiftStart(adminId!, now);
     _status = ShiftStatus(open: true, startedAt: now.toUtc(), warehouseName: warehouseName, warehouseId: warehouseId);
     _local = true;
     _loaded = true;
@@ -272,7 +383,55 @@ class _ShiftBarState extends State<ShiftBar> {
   }
 
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    if (_controller.corrections.isNotEmpty && !_showingCorrections) {
+      _showingCorrections = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _showCorrections());
+    }
+  }
+
+  bool _showingCorrections = false;
+
+  /// An offline payout reached the server and its total came out different
+  /// (usually a penalty or another day at sync, docs 14.4/14.6).
+  Future<void> _showCorrections() async {
+    final list = _controller.takeCorrections();
+    if (!mounted || list.isEmpty) {
+      _showingCorrections = false;
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Зарплата уточнена'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final c in list)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Выплата, оформленная без связи ${_fmtDate(c.estimate.computedAt.toLocal())}: '
+                  'на кассе посчитано ${formatMoney(c.estimate.totalAmount)}, '
+                  'по расчёту сервера — ${formatMoney(c.actualTotal)}.',
+                  style: const TextStyle(fontSize: 16),
+                ),
+              ),
+            Text('Окончательная сумма — по серверу. Расхождение видно супер-админу в разделе «Расхождения зарплаты».',
+                style: TextStyle(color: Colors.grey.shade700)),
+          ],
+        ),
+        actions: [FilledButton(onPressed: () => Navigator.pop(context), child: const Text('Понятно'))],
+      ),
+    );
+    _showingCorrections = false;
+  }
+
+  static String _fmtDate(DateTime t) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.day)}.${two(t.month)} в ${two(t.hour)}:${two(t.minute)}';
   }
 
   void _showError(String message) {
@@ -368,6 +527,9 @@ class _ShiftBarState extends State<ShiftBar> {
       ),
     );
     if (confirmed != true) return;
+    // What the offline payout needs about this shift - gone once it's closed.
+    final startedAt = _controller.status.startedAt;
+    final settings = _controller.status.wageSettings;
     setState(() => _busy = true);
     bool closedOnServer;
     try {
@@ -379,27 +541,94 @@ class _ShiftBarState extends State<ShiftBar> {
     }
     if (mounted) setState(() => _busy = false);
     if (closedOnServer) {
-      await _issuePayout();
-    } else if (mounted) {
+      await _issuePayout(startedAt: startedAt, settings: settings);
+    } else {
+      await _issueOfflinePayout(startedAt: startedAt, settings: settings);
+    }
+  }
+
+  Future<bool?> _printSlip(ShiftPayout payout, DateTime at, {bool offline = false}) async {
+    final printer = widget.printerService;
+    if (printer == null) return null;
+    return printer.printPayoutSlip(
+      payout: payout,
+      cashierName: widget.adminName,
+      warehouseName: _lastWarehouseName,
+      timestamp: at,
+      offline: offline,
+    );
+  }
+
+  /// No server: the payout is computed here (docs 14.4), handed out now and
+  /// sent as `finish-work` with this estimate at the next sync.
+  Future<void> _issueOfflinePayout({DateTime? startedAt, WageSettings? settings}) async {
+    if (!mounted) return;
+    final estimate = await _controller.estimateOfflinePayout(shiftStartedAt: startedAt, shiftSettings: settings);
+    if (!mounted) return;
+    if (estimate == null) {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Смена завершена офлайн'),
           content: const Text(
             'Связи с сервером нет. Смена и все продажи сохранены на этом компьютере и будут отправлены '
-            'автоматически, когда связь появится (статус — кнопка «Синхронизация» слева).\n\n'
+            'автоматически, когда связь появится.\n\n'
             'Зарплату можно будет оформить после синхронизации — кнопкой «Оформить выплату».',
           ),
           actions: [FilledButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
         ),
       );
+      return;
     }
+    final payout = estimate.toPayout();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => PayoutDialog(
+        payout: payout,
+        repository: _controller.repository,
+        offline: true,
+        approximate: estimate.approximate,
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _controller.payOutOffline(estimate);
+    } catch (e) {
+      _showError(apiErrorMessage(e, 'Не удалось сохранить выплату'));
+      return;
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => PayoutDialog(
+        payout: payout,
+        repository: _controller.repository,
+        paid: true,
+        offline: true,
+        approximate: estimate.approximate,
+        onPrint: widget.printerService == null
+            ? null
+            : () async => await _printSlip(payout, estimate.computedAt.toLocal(), offline: true) ?? false,
+      ),
+    );
   }
 
-  Future<void> _issuePayout() async {
+  Future<void> _issuePayout({DateTime? startedAt, WageSettings? settings}) async {
     setState(() => _busy = true);
     try {
-      final preview = await _controller.repository.payoutPreview();
+      final ShiftPayout preview;
+      try {
+        preview = await _controller.repository.payoutPreview();
+      } on Object catch (e) {
+        if (!ApiClient.isConnectionFailure(e)) rethrow;
+        // Shift closed on the server, but the connection dropped before the
+        // payout: compute it here.
+        if (mounted) setState(() => _busy = false);
+        await _issueOfflinePayout(startedAt: startedAt, settings: settings);
+        return;
+      }
       if (!mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
@@ -407,9 +636,8 @@ class _ShiftBarState extends State<ShiftBar> {
         builder: (context) => PayoutDialog(payout: preview, repository: _controller.repository),
       );
       if (confirmed != true) return;
-      final result = await _controller.repository.finishWork();
+      final result = await _controller.finishWork();
       final paidAt = DateTime.now();
-      await _controller.refresh();
       if (!mounted) return;
       final printer = widget.printerService;
       await showDialog<void>(
@@ -421,12 +649,7 @@ class _ShiftBarState extends State<ShiftBar> {
           paid: true,
           onPrint: printer == null
               ? null
-              : () => printer.printPayoutSlip(
-                    payout: result,
-                    cashierName: widget.adminName,
-                    warehouseName: _lastWarehouseName,
-                    timestamp: paidAt,
-                  ),
+              : () async => await _printSlip(result, paidAt) ?? false,
         ),
       );
     } catch (e) {

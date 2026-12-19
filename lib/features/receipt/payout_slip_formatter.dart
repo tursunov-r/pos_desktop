@@ -11,9 +11,13 @@ class PayoutSlipData {
     required this.timestamp,
     this.cashierName,
     this.warehouseName,
+    this.offline = false,
   });
 
   final ShiftPayout payout;
+
+  /// Computed on the terminal without the server - a preliminary figure.
+  final bool offline;
   final String shopName;
   final DateTime timestamp;
   final String? cashierName;
@@ -51,6 +55,7 @@ List<String> buildPayoutSlipLines(PayoutSlipData data, {required int charsPerLin
 
   lines.addAll(wrapText(data.shopName, charsPerLine));
   lines.add(payoutSlipTitle);
+  if (data.offline) lines.add('ПРЕДВАРИТЕЛЬНО (БЕЗ СВЯЗИ)');
   lines.add(divider);
   lines.add('${_date(data.timestamp)} ${_time(data.timestamp)}');
   final cashier = data.cashierName?.trim();
@@ -94,6 +99,10 @@ List<String> buildPayoutSlipLines(PayoutSlipData data, {required int charsPerLin
     lines.addAll(wrapText('(спишется со следующих выплат)', charsPerLine));
   }
 
+  if (data.offline) {
+    lines.add(divider);
+    lines.addAll(wrapText('Рассчитано на кассе без связи с сервером. Окончательная сумма - по расчёту сервера.', charsPerLine));
+  }
   lines.add(divider);
   lines.add('');
   lines.add('Получил: _______________');

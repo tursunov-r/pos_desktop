@@ -77,7 +77,8 @@ class OutboxShiftEvent extends Table {
   TextColumn get clientActionId => text()();
   IntColumn get adminId => integer()();
 
-  /// 'start' | 'end'
+  /// 'start' | 'end' | 'finish' (payout: `finish-work` with the offline
+  /// estimate in [payloadJson])
   TextColumn get type => text()();
   IntColumn get warehouseId => integer().nullable()();
 
@@ -85,6 +86,9 @@ class OutboxShiftEvent extends Table {
   DateTimeColumn get occurredAt => dateTime()();
   DateTimeColumn get syncedAt => dateTime().nullable()();
   TextColumn get lastError => text().nullable()();
+
+  /// Extra data of the event (the offline payout estimate of a 'finish').
+  TextColumn get payloadJson => text().nullable()();
 
   @override
   Set<Column> get primaryKey => {clientActionId};

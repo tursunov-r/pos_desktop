@@ -10,8 +10,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pos_desktop/core/auth/credential_store.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/db/app_database.dart';
+import 'package:pos_desktop/core/db/local_store.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
 import 'package:pos_desktop/features/catalog/catalog_sync_service.dart';
+import 'package:pos_desktop/features/shift/offline_payout.dart';
 import 'package:pos_desktop/features/sync/sync_engine.dart';
 
 /// Fake transport that routes canned responses by request path, and can be
@@ -435,6 +437,48 @@ void main() {
     expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
     expect(await db.select(db.outboxSale).get(), isEmpty);
     expect(syncEngine.state.value.phase, SyncPhase.idle);
+  });
+
+  test('offline payout replays as finish-work with offline_estimate after the end; a different total is kept', () async {
+    await credentialStore.saveAfterPinLogin(adminId: 7, permissions: const [], refreshToken: 'rt');
+    final t0 = DateTime.utc(2026, 12, 20, 18);
+    // Enqueued in reverse order on purpose: the replay order is end -> finish.
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'finish', occurredAt: t0, payload: {
+      'wage_amount': 2099.5,
+      'commission_amount': 800.5,
+      'total_amount': 2900,
+      'computed_at': t0.toIso8601String(),
+      'today_sales': 16010,
+      'applicable_percent': 5,
+    });
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'end', occurredAt: t0.subtract(const Duration(seconds: 3)));
+    adapter.responses['/admin/shifts/end'] = {'id': 1};
+    // The server knew a penalty: 500 less.
+    adapter.responses['/admin/shifts/finish-work'] = {
+      'wage_amount': 2099.5,
+      'commission_amount': 300.5,
+      'total_amount': 2400,
+      'applicable_percent': 5,
+    };
+
+    expect(await syncEngine.syncNow(), isTrue);
+
+    final shiftCalls = adapter.requests.where((r) => r.path.startsWith('/admin/shifts/')).toList();
+    expect(shiftCalls.map((r) => r.path), ['/admin/shifts/end', '/admin/shifts/finish-work']);
+    expect((shiftCalls.last.data as Map)['offline_estimate'], {
+      'wage_amount': 2099.5,
+      'commission_amount': 800.5,
+      'total_amount': 2900.0,
+      'computed_at': t0.toIso8601String(),
+    });
+    expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
+
+    final payoutStore = OfflinePayoutStore(LocalStore(db));
+    final corrections = await payoutStore.takeCorrections(7);
+    expect(corrections.single.estimate.totalAmount, 2900);
+    expect(corrections.single.actualTotal, 2400);
+    // "paid today" corrected to what the server really paid (from 0 + diff).
+    expect((await payoutStore.paidOn(7, t0)).commission, -500);
   });
 
   test('no connection: everything stays queued (survives until the server is back)', () async {

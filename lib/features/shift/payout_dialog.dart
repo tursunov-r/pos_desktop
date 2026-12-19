@@ -31,12 +31,21 @@ class PayoutDialog extends StatefulWidget {
     required this.payout,
     required this.repository,
     this.paid = false,
+    this.offline = false,
+    this.approximate = false,
     this.onPrint,
   });
 
   final ShiftPayout payout;
   final ShiftRepository repository;
   final bool paid;
+
+  /// Computed on this terminal without the server (docs 14.4): a preview,
+  /// settled by `finish-work` at the next sync.
+  final bool offline;
+
+  /// [offline] with a fallback for the wage settings or commission scale.
+  final bool approximate;
 
   /// Prints the slip; resolves to whether it reached the printer.
   final Future<bool> Function()? onPrint;
@@ -177,7 +186,10 @@ class _PayoutDialogState extends State<PayoutDialog> {
     final hasPenalties = p.penalties.isNotEmpty;
     final percent = formatPercent(p.applicablePercent);
     return AlertDialog(
-      title: Text(widget.paid ? 'Выплата оформлена' : 'Зарплата продавца'),
+      title: Text([
+        widget.paid ? 'Выплата оформлена' : 'Зарплата продавца',
+        if (widget.offline) '(без связи)',
+      ].join(' ')),
       content: SizedBox(
         width: 520,
         child: SingleChildScrollView(
@@ -185,6 +197,25 @@ class _PayoutDialogState extends State<PayoutDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (widget.offline)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    border: Border.all(color: Colors.orange.shade300),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    [
+                      'Выполнено офлайн — будет сверено при подключении.',
+                      'Штрафы за возвраты здесь не учтены, их вычтет сервер.',
+                      if (widget.approximate)
+                        'Ставка или сетка комиссий на этом компьютере неизвестны — сумма приблизительная.',
+                    ].join('\n'),
+                    style: TextStyle(color: Colors.orange.shade900),
+                  ),
+                ),
               _row('Ставка (ЗП за смену)', formatMoney(p.wageAmount)),
               _row(
                 'Комиссия $percent% с продаж ${formatMoney(p.todaySales)}',
@@ -213,10 +244,13 @@ class _PayoutDialogState extends State<PayoutDialog> {
                   ),
                 ),
               if (widget.paid && p.totalAmount > 0)
-                const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text('Сумма уже списана из кассы склада — выдайте её продавцу сейчас.',
-                      style: TextStyle(fontSize: 16)),
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(
+                      widget.offline
+                          ? 'Выдайте сумму продавцу из кассы. Списание из кассы склада и окончательный расчёт — при синхронизации.'
+                          : 'Сумма уже списана из кассы склада — выдайте её продавцу сейчас.',
+                      style: const TextStyle(fontSize: 16)),
                 ),
               if (p.totalAmount <= 0)
                 const Padding(

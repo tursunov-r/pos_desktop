@@ -145,6 +145,7 @@ class ReceiptPrinterService {
     String? cashierName,
     String? warehouseName,
     DateTime? timestamp,
+    bool offline = false,
   }) async {
     final settings = await loadPrinterSettings();
     if (settings == null) return false;
@@ -156,6 +157,7 @@ class ReceiptPrinterService {
       timestamp: timestamp ?? DateTime.now(),
       cashierName: cashierName,
       warehouseName: warehouseName,
+      offline: offline,
     );
     try {
       final bytes = await buildPayoutSlipBytes(data, paperWidthMm: settings.paperWidthMm);

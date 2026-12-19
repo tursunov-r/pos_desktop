@@ -2062,6 +2062,17 @@ class $OutboxShiftEventTable extends OutboxShiftEvent
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _payloadJsonMeta = const VerificationMeta(
+    'payloadJson',
+  );
+  @override
+  late final GeneratedColumn<String> payloadJson = GeneratedColumn<String>(
+    'payload_json',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   @override
   List<GeneratedColumn> get $columns => [
     clientActionId,
@@ -2071,6 +2082,7 @@ class $OutboxShiftEventTable extends OutboxShiftEvent
     occurredAt,
     syncedAt,
     lastError,
+    payloadJson,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -2140,6 +2152,15 @@ class $OutboxShiftEventTable extends OutboxShiftEvent
         lastError.isAcceptableOrUnknown(data['last_error']!, _lastErrorMeta),
       );
     }
+    if (data.containsKey('payload_json')) {
+      context.handle(
+        _payloadJsonMeta,
+        payloadJson.isAcceptableOrUnknown(
+          data['payload_json']!,
+          _payloadJsonMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -2177,6 +2198,10 @@ class $OutboxShiftEventTable extends OutboxShiftEvent
         DriftSqlType.string,
         data['${effectivePrefix}last_error'],
       ),
+      payloadJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}payload_json'],
+      ),
     );
   }
 
@@ -2191,7 +2216,8 @@ class OutboxShiftEventData extends DataClass
   final String clientActionId;
   final int adminId;
 
-  /// 'start' | 'end'
+  /// 'start' | 'end' | 'finish' (payout: `finish-work` with the offline
+  /// estimate in [payloadJson])
   final String type;
   final int? warehouseId;
 
@@ -2199,6 +2225,9 @@ class OutboxShiftEventData extends DataClass
   final DateTime occurredAt;
   final DateTime? syncedAt;
   final String? lastError;
+
+  /// Extra data of the event (the offline payout estimate of a 'finish').
+  final String? payloadJson;
   const OutboxShiftEventData({
     required this.clientActionId,
     required this.adminId,
@@ -2207,6 +2236,7 @@ class OutboxShiftEventData extends DataClass
     required this.occurredAt,
     this.syncedAt,
     this.lastError,
+    this.payloadJson,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -2223,6 +2253,9 @@ class OutboxShiftEventData extends DataClass
     }
     if (!nullToAbsent || lastError != null) {
       map['last_error'] = Variable<String>(lastError);
+    }
+    if (!nullToAbsent || payloadJson != null) {
+      map['payload_json'] = Variable<String>(payloadJson);
     }
     return map;
   }
@@ -2242,6 +2275,9 @@ class OutboxShiftEventData extends DataClass
       lastError: lastError == null && nullToAbsent
           ? const Value.absent()
           : Value(lastError),
+      payloadJson: payloadJson == null && nullToAbsent
+          ? const Value.absent()
+          : Value(payloadJson),
     );
   }
 
@@ -2258,6 +2294,7 @@ class OutboxShiftEventData extends DataClass
       occurredAt: serializer.fromJson<DateTime>(json['occurredAt']),
       syncedAt: serializer.fromJson<DateTime?>(json['syncedAt']),
       lastError: serializer.fromJson<String?>(json['lastError']),
+      payloadJson: serializer.fromJson<String?>(json['payloadJson']),
     );
   }
   @override
@@ -2271,6 +2308,7 @@ class OutboxShiftEventData extends DataClass
       'occurredAt': serializer.toJson<DateTime>(occurredAt),
       'syncedAt': serializer.toJson<DateTime?>(syncedAt),
       'lastError': serializer.toJson<String?>(lastError),
+      'payloadJson': serializer.toJson<String?>(payloadJson),
     };
   }
 
@@ -2282,6 +2320,7 @@ class OutboxShiftEventData extends DataClass
     DateTime? occurredAt,
     Value<DateTime?> syncedAt = const Value.absent(),
     Value<String?> lastError = const Value.absent(),
+    Value<String?> payloadJson = const Value.absent(),
   }) => OutboxShiftEventData(
     clientActionId: clientActionId ?? this.clientActionId,
     adminId: adminId ?? this.adminId,
@@ -2290,6 +2329,7 @@ class OutboxShiftEventData extends DataClass
     occurredAt: occurredAt ?? this.occurredAt,
     syncedAt: syncedAt.present ? syncedAt.value : this.syncedAt,
     lastError: lastError.present ? lastError.value : this.lastError,
+    payloadJson: payloadJson.present ? payloadJson.value : this.payloadJson,
   );
   OutboxShiftEventData copyWithCompanion(OutboxShiftEventCompanion data) {
     return OutboxShiftEventData(
@@ -2306,6 +2346,9 @@ class OutboxShiftEventData extends DataClass
           : this.occurredAt,
       syncedAt: data.syncedAt.present ? data.syncedAt.value : this.syncedAt,
       lastError: data.lastError.present ? data.lastError.value : this.lastError,
+      payloadJson: data.payloadJson.present
+          ? data.payloadJson.value
+          : this.payloadJson,
     );
   }
 
@@ -2318,7 +2361,8 @@ class OutboxShiftEventData extends DataClass
           ..write('warehouseId: $warehouseId, ')
           ..write('occurredAt: $occurredAt, ')
           ..write('syncedAt: $syncedAt, ')
-          ..write('lastError: $lastError')
+          ..write('lastError: $lastError, ')
+          ..write('payloadJson: $payloadJson')
           ..write(')'))
         .toString();
   }
@@ -2332,6 +2376,7 @@ class OutboxShiftEventData extends DataClass
     occurredAt,
     syncedAt,
     lastError,
+    payloadJson,
   );
   @override
   bool operator ==(Object other) =>
@@ -2343,7 +2388,8 @@ class OutboxShiftEventData extends DataClass
           other.warehouseId == this.warehouseId &&
           other.occurredAt == this.occurredAt &&
           other.syncedAt == this.syncedAt &&
-          other.lastError == this.lastError);
+          other.lastError == this.lastError &&
+          other.payloadJson == this.payloadJson);
 }
 
 class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
@@ -2354,6 +2400,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
   final Value<DateTime> occurredAt;
   final Value<DateTime?> syncedAt;
   final Value<String?> lastError;
+  final Value<String?> payloadJson;
   final Value<int> rowid;
   const OutboxShiftEventCompanion({
     this.clientActionId = const Value.absent(),
@@ -2363,6 +2410,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
     this.occurredAt = const Value.absent(),
     this.syncedAt = const Value.absent(),
     this.lastError = const Value.absent(),
+    this.payloadJson = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   OutboxShiftEventCompanion.insert({
@@ -2373,6 +2421,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
     required DateTime occurredAt,
     this.syncedAt = const Value.absent(),
     this.lastError = const Value.absent(),
+    this.payloadJson = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : clientActionId = Value(clientActionId),
        adminId = Value(adminId),
@@ -2386,6 +2435,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
     Expression<DateTime>? occurredAt,
     Expression<DateTime>? syncedAt,
     Expression<String>? lastError,
+    Expression<String>? payloadJson,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -2396,6 +2446,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
       if (occurredAt != null) 'occurred_at': occurredAt,
       if (syncedAt != null) 'synced_at': syncedAt,
       if (lastError != null) 'last_error': lastError,
+      if (payloadJson != null) 'payload_json': payloadJson,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -2408,6 +2459,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
     Value<DateTime>? occurredAt,
     Value<DateTime?>? syncedAt,
     Value<String?>? lastError,
+    Value<String?>? payloadJson,
     Value<int>? rowid,
   }) {
     return OutboxShiftEventCompanion(
@@ -2418,6 +2470,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
       occurredAt: occurredAt ?? this.occurredAt,
       syncedAt: syncedAt ?? this.syncedAt,
       lastError: lastError ?? this.lastError,
+      payloadJson: payloadJson ?? this.payloadJson,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -2446,6 +2499,9 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
     if (lastError.present) {
       map['last_error'] = Variable<String>(lastError.value);
     }
+    if (payloadJson.present) {
+      map['payload_json'] = Variable<String>(payloadJson.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -2462,6 +2518,7 @@ class OutboxShiftEventCompanion extends UpdateCompanion<OutboxShiftEventData> {
           ..write('occurredAt: $occurredAt, ')
           ..write('syncedAt: $syncedAt, ')
           ..write('lastError: $lastError, ')
+          ..write('payloadJson: $payloadJson, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -3766,6 +3823,7 @@ typedef $$OutboxShiftEventTableCreateCompanionBuilder =
       required DateTime occurredAt,
       Value<DateTime?> syncedAt,
       Value<String?> lastError,
+      Value<String?> payloadJson,
       Value<int> rowid,
     });
 typedef $$OutboxShiftEventTableUpdateCompanionBuilder =
@@ -3777,6 +3835,7 @@ typedef $$OutboxShiftEventTableUpdateCompanionBuilder =
       Value<DateTime> occurredAt,
       Value<DateTime?> syncedAt,
       Value<String?> lastError,
+      Value<String?> payloadJson,
       Value<int> rowid,
     });
 
@@ -3821,6 +3880,11 @@ class $$OutboxShiftEventTableFilterComposer
 
   ColumnFilters<String> get lastError => $composableBuilder(
     column: $table.lastError,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get payloadJson => $composableBuilder(
+    column: $table.payloadJson,
     builder: (column) => ColumnFilters(column),
   );
 }
@@ -3868,6 +3932,11 @@ class $$OutboxShiftEventTableOrderingComposer
     column: $table.lastError,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<String> get payloadJson => $composableBuilder(
+    column: $table.payloadJson,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$OutboxShiftEventTableAnnotationComposer
@@ -3905,6 +3974,11 @@ class $$OutboxShiftEventTableAnnotationComposer
 
   GeneratedColumn<String> get lastError =>
       $composableBuilder(column: $table.lastError, builder: (column) => column);
+
+  GeneratedColumn<String> get payloadJson => $composableBuilder(
+    column: $table.payloadJson,
+    builder: (column) => column,
+  );
 }
 
 class $$OutboxShiftEventTableTableManager
@@ -3951,6 +4025,7 @@ class $$OutboxShiftEventTableTableManager
                 Value<DateTime> occurredAt = const Value.absent(),
                 Value<DateTime?> syncedAt = const Value.absent(),
                 Value<String?> lastError = const Value.absent(),
+                Value<String?> payloadJson = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => OutboxShiftEventCompanion(
                 clientActionId: clientActionId,
@@ -3960,6 +4035,7 @@ class $$OutboxShiftEventTableTableManager
                 occurredAt: occurredAt,
                 syncedAt: syncedAt,
                 lastError: lastError,
+                payloadJson: payloadJson,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -3971,6 +4047,7 @@ class $$OutboxShiftEventTableTableManager
                 required DateTime occurredAt,
                 Value<DateTime?> syncedAt = const Value.absent(),
                 Value<String?> lastError = const Value.absent(),
+                Value<String?> payloadJson = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => OutboxShiftEventCompanion.insert(
                 clientActionId: clientActionId,
@@ -3980,6 +4057,7 @@ class $$OutboxShiftEventTableTableManager
                 occurredAt: occurredAt,
                 syncedAt: syncedAt,
                 lastError: lastError,
+                payloadJson: payloadJson,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

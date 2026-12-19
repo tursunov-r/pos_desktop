@@ -1,4 +1,5 @@
 import '../../core/network/api_client.dart';
+import 'offline_payout.dart';
 
 double _num(dynamic v) => (v as num?)?.toDouble() ?? 0;
 
@@ -14,9 +15,14 @@ class ShiftStatus {
     this.commissionAmount = 0,
     this.todaySales = 0,
     this.applicablePercent = 0,
+    this.wageSettings,
   });
 
   final bool open;
+
+  /// Wage mode/rates snapshotted when the open shift started (if the server
+  /// sends them) - used to compute the payout offline.
+  final WageSettings? wageSettings;
 
   /// UTC start of the open shift (server sends naive UTC `YYYY-MM-DD HH:MM:SS`).
   final DateTime? startedAt;
@@ -44,6 +50,7 @@ class ShiftStatus {
         'commission_amount': commissionAmount,
         'today_sales': todaySales,
         'applicable_percent': applicablePercent,
+        if (wageSettings != null) 'wage_settings': wageSettings!.toJson(),
       };
 
   factory ShiftStatus.fromSnapshot(Map<String, dynamic> json) => ShiftStatus(
@@ -55,6 +62,7 @@ class ShiftStatus {
         commissionAmount: _num(json['commission_amount']),
         todaySales: _num(json['today_sales']),
         applicablePercent: _num(json['applicable_percent']),
+        wageSettings: WageSettings.fromJson((json['wage_settings'] as Map?)?.cast<String, dynamic>()),
       );
 
   factory ShiftStatus.fromJson(Map<String, dynamic> json) {
@@ -76,6 +84,7 @@ class ShiftStatus {
       commissionAmount: _num(json['commission_amount']),
       todaySales: _num(json['today_sales']),
       applicablePercent: _num(json['applicable_percent']),
+      wageSettings: shift == null ? null : WageSettings.fromServer(shift),
     );
   }
 }
@@ -265,6 +274,20 @@ class ShiftRepository {
     final list = data is List ? data : (data is Map ? (data['history'] ?? data['data'] ?? data['items']) : null);
     return (list as List? ?? const []).whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
   }
+
+  /// `GET /admin/auth/profile` - the admin's own record (wage settings are
+  /// cached from it for the offline payout).
+  Future<dynamic> profile() async => (await _apiClient.get<dynamic>('/admin/auth/profile')).data;
+
+  /// `GET /admin/employee/commission-tiers/{adminId}` - the commission
+  /// scale. May be forbidden for a plain cashier.
+  Future<dynamic> commissionTiers(int adminId) async =>
+      (await _apiClient.get<dynamic>('/admin/employee/commission-tiers/$adminId')).data;
+
+  /// `POST /admin/shifts/finish-work` with the terminal's own estimate
+  /// (docs 14.4) - used when replaying an offline payout.
+  static Map<String, dynamic> finishWorkBody(OfflinePayoutEstimate? estimate) =>
+      estimate == null ? {} : {'offline_estimate': estimate.toRequestJson()};
 
   Future<List<WarehouseOption>> warehouses() async {
     final response = await _apiClient.get<Map<String, dynamic>>(

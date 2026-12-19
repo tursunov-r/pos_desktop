@@ -14,7 +14,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase(super.executor);
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -25,6 +25,9 @@ class AppDatabase extends _$AppDatabase {
             await m.addColumn(outboxSale, outboxSale.lastError);
             await m.createTable(outboxShiftEvent);
             await m.createTable(localKv);
+          }
+          if (from == 2) {
+            await m.addColumn(outboxShiftEvent, outboxShiftEvent.payloadJson);
           }
         },
       );
