@@ -121,10 +121,27 @@ const _receiptFontFallback = ['Courier New', 'Lucida Console'];
 /// wide. Header lines (before the first divider) are centred and bold,
 /// «Итого» is bold.
 Future<({int width, int height, Uint8List bits})> renderReceiptBitmap(ReceiptData data,
-    {required int paperWidthMm}) async {
+    {required int paperWidthMm}) {
+  final lines = buildReceiptLines(data, charsPerLine: charsPerLineForPaperWidth(paperWidthMm));
+  final headerEnd = lines.indexWhere((l) => l.startsWith('---'));
+  return renderLinesBitmap(
+    lines,
+    paperWidthMm: paperWidthMm,
+    bold: (i, line) => i < headerEnd || line.startsWith('Итого:') || line == 'Спасибо за покупку!',
+    center: (i, line) => i < headerEnd || line == 'Спасибо за покупку!',
+  );
+}
+
+/// Draws already-wrapped monospace [lines] as a 1-bit image exactly
+/// [printableDotsForPaperWidth] wide - shared by receipts and payout slips.
+Future<({int width, int height, Uint8List bits})> renderLinesBitmap(
+  List<String> lines, {
+  required int paperWidthMm,
+  bool Function(int index, String line)? bold,
+  bool Function(int index, String line)? center,
+}) async {
   final cols = charsPerLineForPaperWidth(paperWidthMm);
   final width = printableDotsForPaperWidth(paperWidthMm);
-  final lines = buildReceiptLines(data, charsPerLine: cols);
 
   ui.Paragraph paragraph(String text, double fontSize, {bool bold = false, bool center = false, double? maxWidth}) {
     final builder = ui.ParagraphBuilder(ui.ParagraphStyle(
@@ -151,16 +168,13 @@ Future<({int width, int height, Uint8List bits})> renderReceiptBitmap(ReceiptDat
   final fontSize = probe * width / measured * 0.995;
   final lineHeight = (fontSize * 1.22).ceilToDouble();
 
-  final headerEnd = lines.indexWhere((l) => l.startsWith('---'));
   final height = ((lines.length + 1) * lineHeight).ceil();
   final recorder = ui.PictureRecorder();
   final canvas = ui.Canvas(recorder)
     ..drawRect(ui.Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()), ui.Paint()..color = const ui.Color(0xFFFFFFFF));
   for (var i = 0; i < lines.length; i++) {
-    final header = i < headerEnd;
-    final bold = header || lines[i].startsWith('Итого:') || lines[i] == 'Спасибо за покупку!';
-    final center = header || lines[i] == 'Спасибо за покупку!';
-    final p = paragraph(lines[i], fontSize, bold: bold, center: center, maxWidth: width.toDouble());
+    final p = paragraph(lines[i], fontSize,
+        bold: bold?.call(i, lines[i]) ?? false, center: center?.call(i, lines[i]) ?? false, maxWidth: width.toDouble());
     canvas.drawParagraph(p, ui.Offset(0, i * lineHeight + (lineHeight - p.height) / 2));
   }
   final image = await recorder.endRecording().toImage(width, height);
@@ -184,8 +198,11 @@ Future<({int width, int height, Uint8List bits})> renderReceiptBitmap(ReceiptDat
 /// receipt drawn as a raster image (`GS v 0`), so text prints correctly
 /// whatever code page the printer is set to (cheap 58 mm printers default
 /// to a Chinese / PC437 table - text-mode Cyrillic came out as garbage).
-Future<Uint8List> buildReceiptBytes(ReceiptData data, {required int paperWidthMm}) async {
-  final bitmap = await renderReceiptBitmap(data, paperWidthMm: paperWidthMm);
+Future<Uint8List> buildReceiptBytes(ReceiptData data, {required int paperWidthMm}) async =>
+    rasterToEscPos(await renderReceiptBitmap(data, paperWidthMm: paperWidthMm));
+
+/// A rendered bitmap as raw ESC/POS: `GS v 0` bands, feed, cut.
+Uint8List rasterToEscPos(({int width, int height, Uint8List bits}) bitmap) {
   final rowBytes = bitmap.width ~/ 8;
   final out = BytesBuilder()
     ..add([0x1B, 0x40]) // ESC @ - initialize

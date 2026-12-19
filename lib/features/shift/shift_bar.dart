@@ -6,7 +6,9 @@ import '../../core/connectivity/connectivity_service.dart';
 import '../../core/db/local_store.dart';
 import '../../core/format/money.dart';
 import '../../core/network/api_client.dart';
+import '../receipt/receipt_printer_service.dart';
 import '../sync/sync_engine.dart';
+import 'payout_dialog.dart';
 import 'shift_repository.dart';
 
 /// Holds the current admin's shift status so both the shift bar and the POS
@@ -216,9 +218,21 @@ class ShiftController extends ChangeNotifier {
 /// Strip under the app bar: shift state, elapsed time, what the seller has
 /// earned today, and the "Начать смену" / "Завершить смену" actions.
 class ShiftBar extends StatefulWidget {
-  const ShiftBar({super.key, required this.controller, required this.warehouseIds});
+  const ShiftBar({
+    super.key,
+    required this.controller,
+    required this.warehouseIds,
+    this.printerService,
+    this.adminName,
+  });
 
   final ShiftController controller;
+
+  /// Prints the payout slip («Печать расписки»); none = no print button.
+  final ReceiptPrinterService? printerService;
+
+  /// The seller's name on the payout slip.
+  final String? adminName;
 
   /// Warehouses the admin is pinned to (empty = unrestricted).
   final List<int> warehouseIds;
@@ -231,6 +245,10 @@ class _ShiftBarState extends State<ShiftBar> {
   Timer? _tick;
   Timer? _poll;
   bool _busy = false;
+
+  /// Warehouse of the last open shift - printed on the payout slip, which
+  /// is issued after the shift is already closed.
+  String? _lastWarehouseName;
 
   ShiftController get _controller => widget.controller;
 
@@ -386,24 +404,29 @@ class _ShiftBarState extends State<ShiftBar> {
       final confirmed = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
-        builder: (context) => _PayoutDialog(preview: preview),
+        builder: (context) => PayoutDialog(payout: preview, repository: _controller.repository),
       );
       if (confirmed != true) return;
       final result = await _controller.repository.finishWork();
+      final paidAt = DateTime.now();
       await _controller.refresh();
       if (!mounted) return;
+      final printer = widget.printerService;
       await showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Выплата оформлена'),
-          content: Text(
-            result.totalAmount > 0
-                ? 'К выдаче: ${formatMoney(result.totalAmount)}.\n'
-                    'Сумма уже списана из кассы склада — выдайте её продавцу сейчас.'
-                : 'Начислений к выдаче нет.',
-            style: const TextStyle(fontSize: 18),
-          ),
-          actions: [FilledButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        barrierDismissible: false,
+        builder: (context) => PayoutDialog(
+          payout: result,
+          repository: _controller.repository,
+          paid: true,
+          onPrint: printer == null
+              ? null
+              : () => printer.printPayoutSlip(
+                    payout: result,
+                    cashierName: widget.adminName,
+                    warehouseName: _lastWarehouseName,
+                    timestamp: paidAt,
+                  ),
         ),
       );
     } catch (e) {
@@ -424,6 +447,7 @@ class _ShiftBarState extends State<ShiftBar> {
   Widget build(BuildContext context) {
     final status = _controller.status;
     final open = status.open;
+    if (open && status.warehouseName != null) _lastWarehouseName = status.warehouseName;
     final scheme = Theme.of(context).colorScheme;
 
     final List<Widget> info;
@@ -507,57 +531,6 @@ class _ShiftBarState extends State<ShiftBar> {
           ],
         ),
       ),
-    );
-  }
-}
-
-class _PayoutDialog extends StatelessWidget {
-  const _PayoutDialog({required this.preview});
-
-  final ShiftPayout preview;
-
-  @override
-  Widget build(BuildContext context) {
-    Widget row(String label, double value, {bool bold = false}) => Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(label, style: TextStyle(fontSize: bold ? 20 : 16, fontWeight: bold ? FontWeight.w700 : null)),
-              Text(formatMoney(value),
-                  style: TextStyle(fontSize: bold ? 20 : 16, fontWeight: bold ? FontWeight.w700 : FontWeight.w600)),
-            ],
-          ),
-        );
-
-    return AlertDialog(
-      title: const Text('Зарплата продавца'),
-      content: SizedBox(
-        width: 380,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            row('ЗП за смены', preview.wageAmount),
-            row('Комиссия с продаж (${preview.applicablePercent.toStringAsFixed(preview.applicablePercent % 1 == 0 ? 0 : 1)}%)',
-                preview.commissionAmount),
-            const Divider(height: 24),
-            row('Итого к выдаче', preview.totalAmount, bold: true),
-            if (preview.totalAmount <= 0)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Text('Начислять нечего — за сегодня уже всё оформлено или начислений нет.'),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        if (preview.totalAmount > 0)
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Позже')),
-        FilledButton(
-          onPressed: () => Navigator.pop(context, preview.totalAmount > 0),
-          child: Text(preview.totalAmount > 0 ? 'Оформить выплату' : 'OK'),
-        ),
-      ],
     );
   }
 }

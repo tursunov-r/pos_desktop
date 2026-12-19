@@ -80,27 +80,133 @@ class ShiftStatus {
   }
 }
 
+/// Server timestamps are naive UTC (`YYYY-MM-DD HH:MM:SS`) - parsed as UTC
+/// and returned in local time.
+DateTime? parseServerTime(dynamic raw) {
+  if (raw == null) return null;
+  final normalized = raw.toString().replaceFirst(' ', 'T');
+  if (normalized.isEmpty) return null;
+  final hasZone = normalized.endsWith('Z') || RegExp(r'[+-]\d\d:?\d\d$').hasMatch(normalized);
+  return DateTime.tryParse(hasZone ? normalized : '${normalized}Z')?.toLocal();
+}
+
+/// One of today's own POS orders the commission was earned on
+/// (`commission_orders` of payout-preview / finish-work).
+class CommissionOrder {
+  const CommissionOrder({
+    required this.orderId,
+    this.createdAt,
+    this.orderAmount = 0,
+    this.orderStatus,
+    this.paymentMethod,
+    this.cashAmount = 0,
+    this.cardAmount = 0,
+    this.refundAmount = 0,
+    this.netAmount = 0,
+    this.commissionEarned = 0,
+  });
+
+  final int orderId;
+  final DateTime? createdAt;
+  final double orderAmount;
+  final String? orderStatus;
+  final String? paymentMethod;
+  final double cashAmount;
+  final double cardAmount;
+  final double refundAmount;
+
+  /// Order amount minus what was returned - what the commission counts.
+  final double netAmount;
+  final double commissionEarned;
+
+  factory CommissionOrder.fromJson(Map<String, dynamic> json) => CommissionOrder(
+        orderId: (json['order_id'] as num?)?.toInt() ?? 0,
+        createdAt: parseServerTime(json['created_at']),
+        orderAmount: _num(json['order_amount']),
+        orderStatus: json['order_status']?.toString(),
+        paymentMethod: json['payment_method']?.toString(),
+        cashAmount: _num(json['cash_amount']),
+        cardAmount: _num(json['card_amount']),
+        refundAmount: _num(json['refund_amount']),
+        netAmount: _num(json['net_amount']),
+        commissionEarned: _num(json['commission_earned']),
+      );
+}
+
+/// A commission clawback ("штраф") taken from this payout: a sale of this
+/// seller returned on a later day (`penalties` of payout-preview /
+/// finish-work).
+class PayoutPenalty {
+  const PayoutPenalty({required this.clawbackId, this.orderId, this.reason = '', this.amount = 0, this.createdAt});
+
+  final int clawbackId;
+  final int? orderId;
+
+  /// Human-readable, e.g. «Полный возврат чека №123 от 2026-12-16 на сумму 10000».
+  final String reason;
+
+  /// How much of the penalty THIS payout covered (`amount_consumed`).
+  final double amount;
+  final DateTime? createdAt;
+
+  factory PayoutPenalty.fromJson(Map<String, dynamic> json) => PayoutPenalty(
+        clawbackId: (json['clawback_id'] as num?)?.toInt() ?? 0,
+        orderId: (json['order_id'] as num?)?.toInt(),
+        reason: json['reason']?.toString() ?? '',
+        amount: _num(json['amount_consumed']),
+        createdAt: parseServerTime(json['created_at']),
+      );
+}
+
 /// `GET /admin/shifts/payout-preview` and `POST /admin/shifts/finish-work`
-/// both return this breakdown.
+/// both return this breakdown (preview = simulation, finish-work = what was
+/// actually paid out and taken from the till).
 class ShiftPayout {
   const ShiftPayout({
     required this.wageAmount,
     required this.commissionAmount,
     required this.totalAmount,
     required this.applicablePercent,
+    this.todaySales = 0,
+    this.commissionOrders = const [],
+    this.penalties = const [],
+    this.clawbackPending = 0,
+    this.clawbackApplied = 0,
   });
 
   final double wageAmount;
   final double commissionAmount;
   final double totalAmount;
   final double applicablePercent;
+  final double todaySales;
 
-  factory ShiftPayout.fromJson(Map<String, dynamic> json) => ShiftPayout(
-        wageAmount: _num(json['wage_amount']),
-        commissionAmount: _num(json['commission_amount']),
-        totalAmount: _num(json['total_amount']),
-        applicablePercent: _num(json['applicable_percent']),
-      );
+  /// Today's orders the commission came from (empty on an older backend).
+  final List<CommissionOrder> commissionOrders;
+
+  /// Penalties deducted by this payout.
+  final List<PayoutPenalty> penalties;
+
+  /// Penalty debt still left after this payout (carried to next payouts).
+  final double clawbackPending;
+
+  /// Penalty debt this payout covered.
+  final double clawbackApplied;
+
+  factory ShiftPayout.fromJson(Map<String, dynamic> json) {
+    List<Map<String, dynamic>> list(String key) =>
+        (json[key] as List? ?? const []).whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
+    return ShiftPayout(
+      wageAmount: _num(json['wage_amount']),
+      commissionAmount: _num(json['commission_amount']),
+      totalAmount: _num(json['total_amount']),
+      applicablePercent: _num(json['applicable_percent']),
+      todaySales: _num(json['today_sales']),
+      commissionOrders: list('commission_orders').map(CommissionOrder.fromJson).toList(),
+      penalties: list('penalties').map(PayoutPenalty.fromJson).toList(),
+      clawbackPending: _num(json['clawback_pending']),
+      clawbackApplied: _num(json['clawback_applied']),
+    );
+  }
 }
 
 class WarehouseOption {
@@ -142,6 +248,22 @@ class ShiftRepository {
   Future<ShiftPayout> finishWork() async {
     final response = await _apiClient.post<Map<String, dynamic>>('/admin/shifts/finish-work');
     return ShiftPayout.fromJson(response.data!);
+  }
+
+  /// `GET /admin/pos/returns/receipt/{orderId}` - the order with its lines
+  /// (the same lookup the return dialog uses; open to any cashier).
+  Future<Map<String, dynamic>> orderReceipt(int orderId) async {
+    final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/returns/receipt/$orderId');
+    return response.data!;
+  }
+
+  /// `GET /admin/orders/status-history/{orderId}` - who sold / who returned.
+  /// Super-admin only on the server: callers treat a failure as "not shown".
+  Future<List<Map<String, dynamic>>> orderStatusHistory(int orderId) async {
+    final response = await _apiClient.get<dynamic>('/admin/orders/status-history/$orderId');
+    final data = response.data;
+    final list = data is List ? data : (data is Map ? (data['history'] ?? data['data'] ?? data['items']) : null);
+    return (list as List? ?? const []).whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
   }
 
   Future<List<WarehouseOption>> warehouses() async {

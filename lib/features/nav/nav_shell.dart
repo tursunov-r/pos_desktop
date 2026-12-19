@@ -129,7 +129,12 @@ class _NavShellState extends State<NavShell> {
       appBar: _buildAppBar(),
       body: Column(
         children: [
-          ShiftBar(controller: _shiftController, warehouseIds: widget.warehouseIds),
+          ShiftBar(
+            controller: _shiftController,
+            warehouseIds: widget.warehouseIds,
+            printerService: widget.receiptPrinterService,
+            adminName: widget.adminName,
+          ),
           NeedsAttentionBanner(
             needsAttentionCount: widget.syncEngine.needsAttentionCount,
             onTap: _showAffectedSales,

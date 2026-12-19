@@ -1135,6 +1135,21 @@ payment_method}]}` — у каждой позиции есть `order_id`, чт�
 Веб-реализация для копирования 1:1: `MyShift.vue`, блок `finishResult` —
 две сворачиваемые секции под итоговой суммой.
 
+**pos_desktop — реализовано (14.3):** `ShiftPayout` (`shift_repository.dart`)
+читает `commission_orders`/`penalties`/`clawback_pending`/`clawback_applied`
+(старый бэк без них — просто пустые списки). Окно `PayoutDialog`
+(`lib/features/shift/payout_dialog.dart`) — и до выплаты (preview), и после
+`finish-work`: ставка, комиссия (клик → список заказов с комиссией с
+каждого), штрафы (клик → причина, дата, заказ), остаток долга, итог. Номер
+заказа открывает `OrderDetailsDialog`: суммы из `commission_orders`, товары
+через `GET /admin/pos/returns/receipt/{id}`, история статусов через
+`GET /admin/orders/status-history/{id}` (403 у кассира — блок просто не
+показывается). После `finish-work` — кнопка «Печать расписки»:
+`ReceiptPrinterService.printPayoutSlip` → `payout_slip_formatter.dart`, тот
+же растровый ESC/POS, что и чек (ставка, продажи, комиссия, штрафы, ИТОГО,
+заказы, штрафы с причинами, остаток долга, строки «Получил/Выдал» для
+подписей). 14.4 (офлайн-расчёт ЗП) пока НЕ реализован.
+
 ### 14.4. Офлайн-расчёт зарплаты при закрытии смены — логика и синк
 
 **Проблема, которую решаем**: сейчас при закрытии смены офлайн pos_desktop

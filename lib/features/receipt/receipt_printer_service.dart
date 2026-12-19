@@ -5,6 +5,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../core/auth/credential_store.dart';
 import '../../core/network/api_client.dart';
 import '../../core/printer/printer_backend.dart';
+import '../shift/shift_repository.dart';
+import 'payout_slip_formatter.dart';
 import 'receipt_data.dart';
 import 'receipt_formatter.dart';
 
@@ -130,6 +132,34 @@ class ReceiptPrinterService {
     try {
       final bytes = await buildReceiptBytes(data, paperWidthMm: settings.paperWidthMm);
       return await _printerBackend.printRaw(settings.printerName, bytes, docName: 'Чек №$receiptNumber');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Prints the seller's payout slip («расписка»: wage, commission by order,
+  /// penalties, signature lines). Like [printReceipt], returns `false`
+  /// instead of throwing when no printer is set up or printing fails.
+  Future<bool> printPayoutSlip({
+    required ShiftPayout payout,
+    String? cashierName,
+    String? warehouseName,
+    DateTime? timestamp,
+  }) async {
+    final settings = await loadPrinterSettings();
+    if (settings == null) return false;
+    final config = await _cachedShopConfig();
+    final general = config['general'] as Map<String, dynamic>?;
+    final data = PayoutSlipData(
+      payout: payout,
+      shopName: (general?['site_name'] as String?) ?? (general?['company_name'] as String?) ?? 'Магазин',
+      timestamp: timestamp ?? DateTime.now(),
+      cashierName: cashierName,
+      warehouseName: warehouseName,
+    );
+    try {
+      final bytes = await buildPayoutSlipBytes(data, paperWidthMm: settings.paperWidthMm);
+      return await _printerBackend.printRaw(settings.printerName, bytes, docName: 'Расчёт зарплаты');
     } catch (_) {
       return false;
     }
