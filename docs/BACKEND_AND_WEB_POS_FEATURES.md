@@ -391,6 +391,20 @@ total = max(subtotal + tax - ext_discount - coupon_discount, 0)
 | GET | `/returns/search-product` | найти чеки по товару |
 | POST | `/returns/process` | оформить возврат (весь чек или отдельные позиции) |
 
+**pos_desktop — окно возврата.** У каждого чека в списке показана сумма
+(`order.order_amount`), итог по всем найденным чекам и строки искомого товара.
+Открытый чек показывает по каждой позиции название, штрихкод, «цена × кол-во»
+и сумму позиции, сколько уже возвращено, а также сумму чека, уже возвращённое и
+сумму выбранного к возврату. Позиции читаются из `items[]`: `id` (это
+`order_detail_id`), `product_id`, `qty`/`quantity`, `price`, `discount`,
+`remaining_qty`. Название и штрихкод берутся из `product_name`/`barcode`/`code`,
+`product_details` (JSON) или вложенного `product`. Если сервер их не прислал,
+клиент подставляет данные из локального каталога по `product_id`.
+**Нужно от бэка:** в `returns/receipt` и `returns/search-product` у каждой
+позиции явно отдавать `product_name`, `barcode` (код товара) и `price` (цена
+за единицу). Каталог помогает не всегда: снятые с продажи товары в нём
+отсутствуют.
+
 `PUT /price-update/{item_id}` — `PosService.update_item_price(seller_id, item_id,
 price, owner_type)`: `price < 0` → ошибка, иначе `pos_cart_repository.update_item(
 item, {"price": round(price, 2)})`. Это единственная правка, нужная для

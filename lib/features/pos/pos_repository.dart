@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/db/app_database.dart';
 import '../../core/network/api_client.dart';
+import 'return_receipt.dart';
 
 /// A product row as returned by `GET /admin/pos/search-product` — mirrors
 /// the same shape the real Vue admin's POS page consumes.
@@ -374,6 +375,18 @@ class PosRepository {
   Future<Map<String, dynamic>> findReceipt(int orderId) async {
     final response = await _apiClient.get<Map<String, dynamic>>('/admin/pos/returns/receipt/$orderId');
     return response.data!;
+  }
+
+  /// Name/barcode/price of [productIds] from the offline catalog - fills in
+  /// receipt lines the server returned without them.
+  Future<Map<int, CatalogInfo>> catalogInfo(Iterable<int> productIds) async {
+    final db = _db;
+    final ids = productIds.toSet().toList();
+    if (db == null || ids.isEmpty) return const {};
+    final rows = await (db.select(db.productCache)..where((t) => t.productId.isIn(ids))).get();
+    return {
+      for (final r in rows) r.productId: CatalogInfo(name: r.name, code: r.code, unitPrice: r.unitPrice),
+    };
   }
 
   /// `GET /admin/pos/returns/search-product` - every receipt containing a

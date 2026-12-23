@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/format/money.dart';
 import '../../core/i18n/labels.dart';
+import '../pos/receipt_line_view.dart';
+import '../pos/return_receipt.dart';
 import '../receipt/payout_slip_formatter.dart' show formatPercent;
 import 'shift_repository.dart';
 
@@ -333,17 +335,6 @@ class _OrderDetailsDialogState extends State<OrderDetailsDialog> {
 
   static double _n(dynamic v) => v is num ? v.toDouble() : double.tryParse(v?.toString() ?? '') ?? 0;
 
-  static String _itemName(Map<String, dynamic> item) {
-    final details = item['product_details'];
-    final name = item['product_name'] ??
-        item['name'] ??
-        (details is Map ? details['name'] : null) ??
-        (item['product'] is Map ? (item['product'] as Map)['name'] : null);
-    final variant = item['variant']?.toString();
-    final base = name?.toString() ?? 'Товар #${item['product_id']}';
-    return variant == null || variant.isEmpty ? base : '$base ($variant)';
-  }
-
   Widget _kv(String k, String v) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(children: [
@@ -386,14 +377,7 @@ class _OrderDetailsDialogState extends State<OrderDetailsDialog> {
               else ...[
                 const Text('Товары', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
                 const SizedBox(height: 4),
-                for (final item in items)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: Row(children: [
-                      Expanded(child: Text(_itemName(item))),
-                      Text('${item['quantity'] ?? item['qty'] ?? ''} × ${formatMoney(_n(item['price']))}'),
-                    ]),
-                  ),
+                for (final item in items) ReceiptLineView(line: ReceiptLine.fromJson(item)),
                 if (_history.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   const Text('История', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
