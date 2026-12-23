@@ -267,7 +267,8 @@ class OfflinePayoutStore {
     });
     if (exists) return;
     list.add(iso);
-    final cutoff = DateTime.now().toUtc().subtract(const Duration(days: 3));
+    // Only the last few days matter (relative to this start, not the clock).
+    final cutoff = startedAt.toUtc().subtract(const Duration(days: 3));
     list.removeWhere((e) => DateTime.tryParse(e)?.isBefore(cutoff) ?? true);
     await _store.write(_k('starts', adminId), list);
   }

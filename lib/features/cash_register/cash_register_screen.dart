@@ -18,6 +18,39 @@ const _periods = {
   'year': 'Текущий год',
 };
 const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата'};
+/// «Списание (инкассация)» - withdrawals carry their category (a real
+/// column since the backend change, docs section 2).
+String transactionTitle(Map<String, dynamic> txn) {
+  final type = '${_typeLabels[txn['type']] ?? txn['type']}';
+  final category = txn['category']?.toString().trim();
+  return txn['type'] == 'withdrawal' && category != null && category.isNotEmpty ? '$type ($category)' : type;
+}
+
+/// The reason without the category prefix older records were written with
+/// («инкассация: …»), since the category is now shown in the title.
+String? transactionReason(Map<String, dynamic> txn) {
+  var reason = txn['reason']?.toString().trim();
+  final category = txn['category']?.toString().trim();
+  if (reason == null || reason.isEmpty) return null;
+  if (category != null && category.isNotEmpty && reason.toLowerCase().startsWith(category.toLowerCase())) {
+    reason = reason.substring(category.length).replaceFirst(RegExp(r'^[\s:—–-]+'), '').trim();
+  }
+  return reason.isEmpty ? null : reason;
+}
+
+/// Approved withdrawals (pending requests aren't counted; per the backend
+/// rule not an expense): split into инкассация / другое when the report has
+/// the split (docs 14.2), otherwise the single total.
+List<(String, dynamic)> withdrawalStats(Map<String, dynamic> report) {
+  if (report.containsKey('withdrawal_inkassatsiya') || report.containsKey('withdrawal_other')) {
+    return [
+      ('Инкассация (одобрено)', report['withdrawal_inkassatsiya'] ?? 0),
+      ('Другие выдачи (одобрено)', report['withdrawal_other'] ?? 0),
+    ];
+  }
+  return [('Инкассация (одобрено)', report['other_withdrawals'])];
+}
+
 const _statusLabels = {'completed': 'Выполнено', 'pending': 'В ожидании', 'approved': 'Одобрено', 'rejected': 'Отклонено'};
 // Every register transaction tracks physical cash EXCEPT a card sale
 // (logged only for visibility, never affects balance) - green/blue so cash
@@ -285,7 +318,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                           children: [
                             Expanded(
                               child: Text(
-                                '${_typeLabels[txn['type']] ?? txn['type']}: ${_money(txn['amount'])} '
+                                '${transactionTitle(txn)}: ${_money(txn['amount'])} '
                                 '(${_statusLabels[txn['status']] ?? txn['status']})',
                               ),
                             ),
@@ -310,7 +343,7 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
                         subtitle: Text([
                           if (txn['created_by_admin_name'] != null) 'Внёс: ${txn['created_by_admin_name']}',
                           if (txn['decided_by_admin_name'] != null) 'Решил: ${txn['decided_by_admin_name']}',
-                          if (txn['reason'] != null) '${txn['reason']}',
+                          if (transactionReason(txn) != null) transactionReason(txn)!,
                         ].join(' · ')),
                         trailing: Text(txn['balance_after'] == null ? '' : _money(txn['balance_after'])),
                       ),
@@ -357,13 +390,12 @@ class _CashRegisterScreenState extends State<CashRegisterScreen> {
         children: [
           stat('Наличными', report['cash_total']),
           stat('Картой', report['card_total']),
+          if ((report['online_total'] as num? ?? 0) > 0) stat('Онлайн-заказы', report['online_total']),
           stat('Выручка', report['revenue']),
           // Cost of goods and net profit are deliberately not shown on the
           // cashier terminal - management-only figures.
           stat('Зарплата выплачена', report['wages_paid']),
-          // Approved withdrawals only (pending requests aren't counted); per
-          // the backend rule this is not an expense and isn't part of profit.
-          stat('Инкассация (одобрено)', report['other_withdrawals']),
+          ...withdrawalStats(report).map((e) => stat(e.$1, e.$2)),
           stat('Заказов', report['order_count'], money: false),
         ],
       ),
