@@ -58,6 +58,7 @@ CashRegisterTransaction:
     id, register_id, type,              # "sale"|"refund"|"recount"|"withdrawal"|"payout"
     payment_method,                      # "cash"|"card" - только "cash" двигает balance
     amount, balance_after, status,       # "pending"|"completed"|"approved"|"rejected"
+    category,                            # только у type="withdrawal": "инкассация"|"другое"
     reason, reference_type, reference_id,
     created_by_admin_id, decided_by_admin_id, decided_at
 ```
@@ -84,7 +85,10 @@ withdrawal/payout всегда `"cash"` (касса физически хран�
 - `request_withdrawal(owner_type, owner_id, amount, category, comment, admin_id)`
   — заявка на инкассацию, `category` ∈ `("инкассация", "другое")`; "другое" требует
   комментарий. Создаётся как `status="pending"`, фактически не списывает баланс
-  до `decide_withdrawal`.
+  до `decide_withdrawal`. `category` пишется в настоящую колонку (а не только
+  как префикс в `reason`, как было раньше) — именно по ней финансовый отчёт
+  склада (раздел 14.2) считает `withdrawal_inkassatsiya`/`withdrawal_other`
+  отдельно друг от друга.
 - `decide_withdrawal(transaction_id, approve, admin_id, note)` — супер-админ
   подтверждает/отклоняет заявку; подтверждение реально списывает баланс (row-lock,
   защита от двойного решения при гонке). Возвращает **словарь**, не ORM-объект
@@ -274,6 +278,28 @@ payout.id, admin_id)`, списывая кассу склада ИМЕННО З�
 | GET | `/payout-preview` | любой админ | `{wage_amount, commission_amount, total_amount, today_sales, applicable_percent}` |
 | POST | `/finish-work` | любой админ | то же, что preview, но реально закрывает смену, создаёт `AdminPayout` (`is_paid=True`) И сразу списывает кассу (`record_payout`) |
 | GET | `/payouts/recent` | супер-админ | история ПОСЛЕДНИХ `AdminPayout` (до 200) с `admin_name` — только просмотр, нечего подтверждать |
+| GET | `/payouts/{payout_id}` | супер-админ | детализация ОДНОЙ прошлой выплаты — см. ниже |
+
+`GET /payouts/{payout_id}` — "ставка/комиссия/штрафы" drill-down для
+конкретной прошлой выплаты из списка выше:
+```
+{
+  "id": int, "admin_id": int, "admin_name": str|null, "payout_date": date,
+  "wage_amount": float, "commission_amount": float, "total_amount": float,
+  "applicable_percent": float,
+  "commission_orders": [{order_id, net_amount, payment_method,
+                          refund_amount, commission_earned}, ...],
+  "penalties": [{clawback_id, order_id, reason, amount_consumed,
+                 created_at}, ...]
+}
+```
+`commission_orders` пересчитывается заново из заказов этого дня (детерминировано,
+комиссия всегда дневная бракет — раздел 3) — НЕ снапшот. А вот `penalties`
+— это именно то, что `finish_work` реально списал в МОМЕНТ этой выплаты:
+теперь `AdminPayout` хранит `penalties` (JSON) постоянно на самой записи —
+раньше эта детализация была только в живом ответе `finish-work`/
+`payout-preview` и терялась навсегда после закрытия смены, восстановить её
+из чего-то другого было нельзя (в отличие от комиссии).
 
 ### Веб UI
 
@@ -1047,6 +1073,11 @@ GET /admin/dashboard/warehouse-finance-daily/{warehouse_id}?date_from=&date_to=
 День, за который не было ни одного заказа, в списке не появляется вообще
 (не нулевая строка — просто пропущен).
 
+`other_withdrawals` теперь ещё разбит по категориям (та же сумма, просто
+раздельно): `withdrawal_inkassatsiya`, `withdrawal_other` — считаются по
+настоящей колонке `CashRegisterTransaction.category` (раздел 2), не
+парсингом `reason`.
+
 `online_total` — выручка, которая НЕ прошла через POS-кассу (веб-заказы с
 доставкой): `revenue - cash_total - card_total`, т.к. `cash_amount`/
 `card_amount` заполняются только у POS-заказов (`PosService.place_order`),
@@ -1062,12 +1093,30 @@ GET /admin/dashboard/warehouse-shifts/{warehouse_id}/{day}   # day = YYYY-MM-DD
   "shift_id": int, "admin_id": int, "admin_name": str|null,
   "started_at": iso, "ended_at": iso|null, "status": "open"|"closed",
   "wage_amount": float,       // проекция, см. AdminShiftService.project_wage
-  "commission_amount": float  // КОМИССИЯ ЗА ВЕСЬ ДЕНЬ, не за смену —
+  "commission_amount": float, // КОМИССИЯ ЗА ВЕСЬ ДЕНЬ, не за смену —
                                // комиссия всегда дневная (раздел 3), если
                                // у админа 2 смены в этот день, у ОБЕИХ
                                // будет одно и то же число, это не баг
+  "salary_amount": float,     // wage_amount + commission_amount вместе -
+                               // то, что UI показывает одной строкой "ЗП"
+  "opening_balance": float,   // остаток КАССЫ СКЛАДА (не смены - касса одна
+                               // на склад) на момент started_at
+  "closing_balance": float,   // то же самое на момент ended_at (или "сейчас",
+                               // если смена ещё открыта)
+  "recount_difference": float|null
+                               // null, если пересчёта кассы НЕ было в окне
+                               // [started_at, ended_at] - разница никогда не
+                               // считается прогнозом (ожидаемый минус
+                               // фактический), только из настоящего
+                               // CashRegisterService.recount за это время
 }
 ```
+`opening_balance`/`closing_balance` реконструируются из истории
+`CashRegisterTransaction.balance_after` (последняя транзакция склада не
+позже данного момента) — отдельного поля "остаток на начало/конец смены"
+в самой смене нет и не появилось, это не новый стейт, а просто срез по
+времени одной и той же кассы склада.
+
 Может быть 2+ смены за один день (две админа работали посменно/
 параллельно, либо один открывал-закрывал несколько раз) — отсюда и
 исходный запрос фичи.
