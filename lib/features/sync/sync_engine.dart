@@ -325,6 +325,70 @@ class SyncEngine {
     }
   }
 
+  // ------------------------------------------- needs attention (§15)
+
+  DateTime? _attentionCheckedAt;
+  static const _attentionCheckEvery = Duration(minutes: 2);
+
+  /// A stock-negative sale stays flagged locally until a super-admin marks
+  /// it resolved on the web («Проблемы после синхронизации» →
+  /// `attention_resolved_at` is set). Asks the server about every flagged
+  /// order and drops the ones already resolved, so the banner goes out by
+  /// itself. Throttled unless [force]; never throws. Returns how many were
+  /// cleared.
+  Future<int> checkResolvedAttention({bool force = false}) async {
+    final now = DateTime.now();
+    if (!force && _attentionCheckedAt != null && now.difference(_attentionCheckedAt!) < _attentionCheckEvery) {
+      return 0;
+    }
+    _attentionCheckedAt = now;
+    final rows = await (_db.select(_db.outboxSale)
+          ..where((t) => t.needsAttention.equals(true) & t.orderId.isNotNull()))
+        .get();
+    var cleared = 0;
+    for (final row in rows) {
+      final resolved = await _isAttentionResolved(row.adminId, row.orderId!);
+      if (resolved == null && !await _connectivityService.isOnlineNow()) break;
+      if (resolved == true) {
+        await (_db.delete(_db.outboxSale)..where((t) => t.clientActionId.equals(row.clientActionId))).go();
+        cleared++;
+      }
+    }
+    return cleared;
+  }
+
+  /// true/false from `attention_resolved_at`, null = couldn't find out
+  /// (no access, no connection, field not in the response).
+  /// `GET /admin/orders/details/{id}` first (the order view; may be denied
+  /// for a cashier), then the cashier-accessible POS receipt.
+  Future<bool?> _isAttentionResolved(int? adminId, int orderId) async {
+    for (final path in ['/admin/orders/details/$orderId', '/admin/pos/returns/receipt/$orderId']) {
+      try {
+        final response = await _apiClient.requestAs<dynamic>(adminId, 'GET', path);
+        final resolved = attentionResolved(response.data);
+        if (resolved != null) return resolved;
+      } catch (e) {
+        if (ApiClient.isConnectionFailure(e)) return null;
+      }
+    }
+    return null;
+  }
+
+  /// Reads `attention_resolved_at` from an order response - at the top
+  /// level or inside `order`/`data`. null when the field isn't there.
+  static bool? attentionResolved(dynamic json) {
+    if (json is! Map) return null;
+    if (json.containsKey('attention_resolved_at')) {
+      final v = json['attention_resolved_at'];
+      return v != null && v.toString().isNotEmpty;
+    }
+    for (final key in ['order', 'data']) {
+      final nested = attentionResolved(json[key]);
+      if (nested != null) return nested;
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------- drain
 
   Future<void> _drain() {
@@ -342,6 +406,7 @@ class SyncEngine {
         // Best-effort: the outbox rows above are already confirmed synced, a
         // failed refresh just means stale local stock until the next one.
         await refreshCatalog(extraWarehouses: warehouseIds);
+        await checkResolvedAttention();
       }
     } catch (e) {
       errors.add(e.toString());

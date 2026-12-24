@@ -544,6 +544,54 @@ void main() {
     expect(await db.select(db.outboxSale).get(), hasLength(1));
   });
 
+  test('needs attention: a sale resolved on the web is dropped, an open one stays', () async {
+    Future<void> flagged(String id, int orderId) => db.into(db.outboxSale).insert(OutboxSaleCompanion.insert(
+          clientActionId: id,
+          payloadJson: '{}',
+          createdAt: DateTime(2026, 12, 24),
+          syncedAt: Value(DateTime(2026, 12, 24)),
+          orderId: Value(orderId),
+          needsAttention: const Value(true),
+        ));
+    await flagged('a', 201);
+    await flagged('b', 202);
+    adapter.responses['/admin/orders/details/201'] = {
+      'order': {'id': 201, 'needs_attention': true, 'attention_resolved_at': '2026-12-24T12:00:00'},
+    };
+    adapter.responses['/admin/orders/details/202'] = {
+      'order': {'id': 202, 'needs_attention': true, 'attention_resolved_at': null},
+    };
+
+    expect(await syncEngine.checkResolvedAttention(force: true), 1);
+    final rows = await db.select(db.outboxSale).get();
+    expect(rows.map((r) => r.clientActionId), ['b']);
+    expect(await syncEngine.needsAttentionCount.first, 1);
+  });
+
+  test('needs attention: falls back to the POS receipt when the order view has no field', () async {
+    await db.into(db.outboxSale).insert(OutboxSaleCompanion.insert(
+          clientActionId: 'a',
+          payloadJson: '{}',
+          createdAt: DateTime(2026, 12, 24),
+          syncedAt: Value(DateTime(2026, 12, 24)),
+          orderId: const Value(301),
+          needsAttention: const Value(true),
+        ));
+    adapter.responses['/admin/pos/returns/receipt/301'] = {
+      'order': {'id': 301, 'attention_resolved_at': '2026-12-24 12:00:00'},
+      'items': [],
+    };
+    expect(await syncEngine.checkResolvedAttention(force: true), 1);
+    expect(await db.select(db.outboxSale).get(), isEmpty);
+  });
+
+  test('attentionResolved reads the field at the top level or nested', () {
+    expect(SyncEngine.attentionResolved({'attention_resolved_at': null}), isFalse);
+    expect(SyncEngine.attentionResolved({'data': {'attention_resolved_at': '2026-12-24'}}), isTrue);
+    expect(SyncEngine.attentionResolved({'order': {'id': 1}}), isNull);
+    expect(SyncEngine.attentionResolved(null), isNull);
+  });
+
   test('pendingCount returns the same stream instance on every access', () {
     expect(identical(syncEngine.pendingCount, syncEngine.pendingCount), isTrue);
   });

@@ -5,6 +5,7 @@ import 'package:pos_desktop/core/auth/auth_repository.dart';
 import 'package:pos_desktop/core/config/app_config.dart';
 import 'package:pos_desktop/core/connectivity/connectivity_service.dart';
 import 'package:pos_desktop/core/db/app_database.dart';
+import 'package:pos_desktop/core/format/money.dart';
 import 'package:pos_desktop/core/nav/nav_config.dart';
 import 'package:pos_desktop/core/nav/permission_filter.dart';
 import 'package:pos_desktop/core/network/api_client.dart';
@@ -250,32 +251,66 @@ class _NavShellState extends State<NavShell> {
     }
   }
 
-  /// Minimal affected-lines view: lists the synced order ids flagged
-  /// needsAttention. `OutboxSale` doesn't carry per-line detail beyond its
-  /// raw payload, so this stays a basic id list rather than a full product
-  /// breakdown.
+  /// The synced sales the server flagged as stock-negative. They're closed
+  /// on the web (super-admin: «Проблемы после синхронизации» → stock
+  /// revision → «Отметить решённым»); every sync then asks the server and
+  /// drops the resolved ones, «Проверить сейчас» does it immediately.
   Future<void> _showAffectedSales() async {
     final rows = await (widget.db.select(widget.db.outboxSale)
           ..where((t) => t.needsAttention.equals(true)))
         .get();
     if (!mounted) return;
-    showDialog<void>(
+    String two(int v) => v.toString().padLeft(2, '0');
+    final checked = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Заказы с отрицательным остатком'),
         content: SizedBox(
-          width: 300,
-          child: ListView(
-            shrinkWrap: true,
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (final row in rows) ListTile(title: Text('Заказ №${row.orderId}')),
+              const Text(
+                'Эти продажи прошли, когда товара на складе по учёту не хватало. '
+                'Остаток исправляет администратор на сайте: «Проблемы после синхронизации» → '
+                'ревизия склада → «Отметить решённым». После этого уведомление здесь пропадёт само.',
+              ),
+              const SizedBox(height: 8),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final row in rows)
+                      ListTile(
+                        dense: true,
+                        title: Text(row.orderId == null ? 'Заказ (номер неизвестен)' : 'Заказ №${row.orderId}'),
+                        subtitle: Text(
+                          '${two(row.createdAt.day)}.${two(row.createdAt.month)}.${row.createdAt.year} '
+                          '${two(row.createdAt.hour)}:${two(row.createdAt.minute)}',
+                        ),
+                        trailing: Text(formatMoney(SyncEngine.saleAmount(row.payloadJson))),
+                      ),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Закрыть')),
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Закрыть')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Проверить сейчас')),
         ],
       ),
     );
+    if (checked != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final cleared = await widget.syncEngine.checkResolvedAttention(force: true);
+    final left = rows.length - cleared;
+    messenger.showSnackBar(SnackBar(
+      content: Text(cleared > 0
+          ? 'Решено на сайте: $cleared${left > 0 ? ', ещё не решено: $left' : ''}'
+          : 'Пока не решено на сайте (или нет связи с сервером)'),
+    ));
   }
 }
