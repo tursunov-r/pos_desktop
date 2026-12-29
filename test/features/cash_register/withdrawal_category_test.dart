@@ -16,4 +16,9 @@ void main() {
         [('Инкассация (одобрено)', 500), ('Другие выдачи (одобрено)', 200)]);
     expect(withdrawalStats({'other_withdrawals': 700}), [('Инкассация (одобрено)', 700)]);
   });
+
+  test('deposit and shift recounts read naturally in the history', () {
+    expect(transactionTitle({'type': 'deposit'}), 'Внос наличных');
+    expect(transactionReason({'type': 'recount', 'note': 'Факт на начало смены'}), 'Факт на начало смены');
+  });
 }

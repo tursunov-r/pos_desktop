@@ -579,6 +579,11 @@ class SyncEngine {
   Future<bool?> _sendShiftEvent(OutboxShiftEventData event, List<String> errors) async {
     if (event.type == 'finish') return _sendFinish(event, errors);
     final isStart = event.type == 'start';
+    // Counted cash at the start/end (docs §16) - booked as a recount.
+    Object? actualCash;
+    try {
+      actualCash = (jsonDecode(event.payloadJson ?? '{}') as Map)['actual_cash'];
+    } catch (_) {}
     try {
       await _apiClient.requestAs<dynamic>(
         event.adminId,
@@ -590,6 +595,7 @@ class SyncEngine {
           // When it really happened - the backend should use this instead of
           // the time the sync arrived (see docs, section 10).
           'occurred_at': event.occurredAt.toUtc().toIso8601String(),
+          'actual_cash': ?actualCash,
         },
       );
     } catch (e) {

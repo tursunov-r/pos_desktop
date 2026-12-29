@@ -17,7 +17,7 @@ const _periods = {
   'month': 'Текущий месяц',
   'year': 'Текущий год',
 };
-const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата'};
+const _typeLabels = {'sale': 'Продажа', 'refund': 'Возврат', 'recount': 'Пересчёт', 'withdrawal': 'Списание', 'payout': 'Выплата', 'deposit': 'Внос наличных'};
 /// «Списание (инкассация)» - withdrawals carry their category (a real
 /// column since the backend change, docs section 2).
 String transactionTitle(Map<String, dynamic> txn) {
@@ -29,7 +29,7 @@ String transactionTitle(Map<String, dynamic> txn) {
 /// The reason without the category prefix older records were written with
 /// («инкассация: …»), since the category is now shown in the title.
 String? transactionReason(Map<String, dynamic> txn) {
-  var reason = txn['reason']?.toString().trim();
+  var reason = (txn['reason'] ?? txn['note'])?.toString().trim();
   final category = txn['category']?.toString().trim();
   if (reason == null || reason.isEmpty) return null;
   if (category != null && category.isNotEmpty && reason.toLowerCase().startsWith(category.toLowerCase())) {

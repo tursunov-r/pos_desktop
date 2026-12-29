@@ -238,14 +238,20 @@ class ShiftRepository {
 
   /// [warehouseId] null lets the server use the admin's single pinned
   /// warehouse.
-  Future<void> start({int? warehouseId}) async {
-    await _apiClient.post<dynamic>('/admin/shifts/start', data: {'warehouse_id': warehouseId});
+  /// [actualCash] - cash counted in the register right now (docs §16): the
+  /// server books it as a recount «Факт на начало смены».
+  Future<void> start({int? warehouseId, double? actualCash}) async {
+    await _apiClient.post<dynamic>('/admin/shifts/start', data: {
+      'warehouse_id': warehouseId,
+      'actual_cash': ?actualCash,
+    });
   }
 
   /// Closes the open shift; the server accrues the shift wage at this point
   /// (before that, `payout-preview` doesn't include the running shift).
-  Future<void> end() async {
-    await _apiClient.post<dynamic>('/admin/shifts/end');
+  /// [actualCash] - counted cash at closing (recount «Факт на конец смены»).
+  Future<void> end({double? actualCash}) async {
+    await _apiClient.post<dynamic>('/admin/shifts/end', data: {'actual_cash': ?actualCash});
   }
 
   Future<ShiftPayout> payoutPreview() async {

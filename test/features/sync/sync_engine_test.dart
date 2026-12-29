@@ -396,7 +396,8 @@ void main() {
   test('offline shift + sales replay in the order they happened: start -> sales -> end', () async {
     await credentialStore.saveAfterPinLogin(adminId: 7, permissions: const [], refreshToken: 'rt');
     final t0 = DateTime(2026, 12, 12, 9);
-    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'start', warehouseId: 3, occurredAt: t0);
+    await syncEngine.enqueueShiftEvent(
+        adminId: 7, type: 'start', warehouseId: 3, occurredAt: t0, payload: {'actual_cash': 12000});
     for (final (id, minutes) in [('s1', 5), ('s2', 10)]) {
       await db.into(db.outboxSale).insert(OutboxSaleCompanion.insert(
             clientActionId: id,
@@ -430,6 +431,9 @@ void main() {
     final start = adapter.requests.first.data as Map<String, dynamic>;
     expect(start['warehouse_id'], 3);
     expect(start['occurred_at'], t0.toUtc().toIso8601String());
+    expect(start['actual_cash'], 12000);
+    // No count queued with the end -> no actual_cash sent.
+    expect((adapter.requests[2].data as Map).containsKey('actual_cash'), isFalse);
     final sales = adapter.requests[1].data as Map<String, dynamic>;
     expect((sales['actions'] as List).map((a) => a['client_action_id']), ['s1', 's2']);
     expect(((sales['actions'] as List).first['items'] as List).single['variant'], 'L');

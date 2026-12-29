@@ -41,9 +41,9 @@ class _NoServer extends ShiftRepository {
   @override
   Future<ShiftStatus> status() async => throw _down();
   @override
-  Future<void> start({int? warehouseId}) async => throw _down();
+  Future<void> start({int? warehouseId, double? actualCash}) async => throw _down();
   @override
-  Future<void> end() async => throw _down();
+  Future<void> end({double? actualCash}) async => throw _down();
 }
 
 void main() {
@@ -85,7 +85,7 @@ void main() {
     expect(first.status.open, isFalse);
     expect(first.blocksSales, isTrue);
 
-    await first.start(warehouseId: 3, warehouseName: 'Склад 1');
+    await first.start(warehouseId: 3, warehouseName: 'Склад 1', actualCash: 12000);
     expect(first.status.open, isTrue);
     expect(first.isLocal, isTrue);
     expect(first.blocksSales, isFalse);
@@ -97,12 +97,14 @@ void main() {
     expect(second.status.warehouseName, 'Склад 1');
     expect(second.status.startedAt, isNotNull);
 
-    expect(await second.end(), isFalse); // closed locally, not on the server
+    expect(await second.end(actualCash: 11500.5), isFalse); // closed locally, not on the server
     expect(second.status.open, isFalse);
 
     final events = await db.select(db.outboxShiftEvent).get();
     expect(events.map((e) => e.type), ['start', 'end']);
     expect(events.first.warehouseId, 3);
+    // Counted cash travels with the queued events (docs §16).
+    expect(events.map((e) => e.payloadJson), ['{"actual_cash":12000.0}', '{"actual_cash":11500.5}']);
     expect(events.every((e) => e.adminId == 7), isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 50)); // let the background sync attempt finish
   });

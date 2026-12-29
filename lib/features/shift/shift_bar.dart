@@ -8,6 +8,7 @@ import '../../core/format/money.dart';
 import '../../core/network/api_client.dart';
 import '../receipt/receipt_printer_service.dart';
 import '../sync/sync_engine.dart';
+import 'actual_cash_dialog.dart';
 import 'offline_payout.dart';
 import 'payout_dialog.dart';
 import 'shift_repository.dart';
@@ -255,10 +256,10 @@ class ShiftController extends ChangeNotifier {
 
   /// Opens a shift - on the server if it's reachable, otherwise locally
   /// (queued for sync). [warehouseName] is only used for the local snapshot.
-  Future<void> start({int? warehouseId, String? warehouseName}) async {
+  Future<void> start({int? warehouseId, String? warehouseName, double? actualCash}) async {
     if (!await _hasPendingShiftEvents() && await _online()) {
       try {
-        await repository.start(warehouseId: warehouseId);
+        await repository.start(warehouseId: warehouseId, actualCash: actualCash);
         await refresh();
         return;
       } catch (e) {
@@ -267,7 +268,13 @@ class ShiftController extends ChangeNotifier {
     }
     if (!_offlineCapable) throw StateError('Нет связи с сервером');
     final now = DateTime.now();
-    await syncEngine!.enqueueShiftEvent(adminId: adminId!, type: 'start', warehouseId: warehouseId, occurredAt: now);
+    await syncEngine!.enqueueShiftEvent(
+      adminId: adminId!,
+      type: 'start',
+      warehouseId: warehouseId,
+      occurredAt: now,
+      payload: actualCash == null ? null : {'actual_cash': actualCash},
+    );
     await _payoutStore?.recordShiftStart(adminId!, now);
     _status = ShiftStatus(open: true, startedAt: now.toUtc(), warehouseName: warehouseName, warehouseId: warehouseId);
     _local = true;
@@ -291,7 +298,7 @@ class ShiftController extends ChangeNotifier {
   /// server sees the shift's sales before it closes. Returns true if the
   /// shift was closed ON THE SERVER (the payout can be computed right away),
   /// false if it was closed locally and will be synced later.
-  Future<bool> end() async {
+  Future<bool> end({double? actualCash}) async {
     var pending = 0;
     if (_offlineCapable) {
       await syncEngine!.syncNow().timeout(const Duration(seconds: 30), onTimeout: () => false);
@@ -302,7 +309,7 @@ class ShiftController extends ChangeNotifier {
     }
     if (pending == 0 && await _online()) {
       try {
-        await repository.end();
+        await repository.end(actualCash: actualCash);
         await refresh();
         return true;
       } catch (e) {
@@ -310,7 +317,12 @@ class ShiftController extends ChangeNotifier {
       }
     }
     if (!_offlineCapable) throw StateError('Нет связи с сервером');
-    await syncEngine!.enqueueShiftEvent(adminId: adminId!, type: 'end', occurredAt: DateTime.now());
+    await syncEngine!.enqueueShiftEvent(
+      adminId: adminId!,
+      type: 'end',
+      occurredAt: DateTime.now(),
+      payload: actualCash == null ? null : {'actual_cash': actualCash},
+    );
     _status = ShiftStatus(
       open: false,
       todayWage: _status.todayWage,
@@ -475,7 +487,14 @@ class _ShiftBarState extends State<ShiftBar> {
         warehouseId = picked.id;
         warehouseName = picked.name;
       }
-      await _controller.start(warehouseId: warehouseId, warehouseName: warehouseName);
+      if (!mounted) return;
+      final actualCash = await askActualCash(
+        context,
+        title: 'Наличные на начало смены',
+        hint: 'Посчитайте наличные в кассе и введите сумму.',
+      );
+      if (actualCash == null) return;
+      await _controller.start(warehouseId: warehouseId, warehouseName: warehouseName, actualCash: actualCash);
       if (_controller.isLocal && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text('Нет связи с сервером — смена начата офлайн и будет отправлена при появлении связи'),
@@ -526,14 +545,23 @@ class _ShiftBarState extends State<ShiftBar> {
         ],
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
+    // Counted BEFORE the payout: the shift is closed first and the wage is
+    // taken from the register after that (docs §16).
+    final actualCash = await askActualCash(
+      context,
+      title: 'Наличные на конец смены',
+      hint: 'Посчитайте наличные в кассе сейчас, ДО выплаты зарплаты, и введите сумму. '
+          'Зарплату вы заберёте на следующем шаге.',
+    );
+    if (actualCash == null) return;
     // What the offline payout needs about this shift - gone once it's closed.
     final startedAt = _controller.status.startedAt;
     final settings = _controller.status.wageSettings;
     setState(() => _busy = true);
     bool closedOnServer;
     try {
-      closedOnServer = await _controller.end();
+      closedOnServer = await _controller.end(actualCash: actualCash);
     } catch (e) {
       _showError(apiErrorMessage(e, 'Не удалось завершить смену'));
       if (mounted) setState(() => _busy = false);
