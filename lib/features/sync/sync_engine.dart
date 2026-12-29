@@ -554,6 +554,41 @@ class SyncEngine {
     }
   }
 
+  /// Cash the server doesn't know about yet, made after [since] (null = all):
+  /// the cash part of unsynced sales minus unsynced offline payouts. Added
+  /// to a saved register balance to estimate the cash on hand offline.
+  Future<double> unsyncedCashSince(DateTime? since) async {
+    var total = 0.0;
+    final sales = await (_db.select(_db.outboxSale)..where((t) => t.syncedAt.isNull())).get();
+    for (final r in sales) {
+      if (since != null && !r.createdAt.isAfter(since)) continue;
+      total += saleCashPart(r.payloadJson);
+    }
+    final events = await (_db.select(_db.outboxShiftEvent)
+          ..where((t) => t.syncedAt.isNull() & t.type.equals('finish')))
+        .get();
+    for (final e in events) {
+      if (since != null && !e.occurredAt.isAfter(since)) continue;
+      try {
+        total -= ((jsonDecode(e.payloadJson ?? '{}') as Map)['total_amount'] as num?)?.toDouble() ?? 0;
+      } catch (_) {}
+    }
+    return total;
+  }
+
+  /// The part of a queued sale that went into the cash drawer.
+  static double saleCashPart(String payloadJson) {
+    try {
+      final payload = jsonDecode(payloadJson) as Map<String, dynamic>;
+      final method = payload['payment_method']?.toString() ?? 'cash_on_delivery';
+      if (method == 'card_terminal' || method == 'card') return 0;
+      if (method == 'mixed') return (payload['cash_amount'] as num?)?.toDouble() ?? 0;
+      return saleAmount(payloadJson);
+    } catch (_) {
+      return 0;
+    }
+  }
+
   /// Unsynced sales of [adminId] made on the UTC day of [day].
   Future<double> unsyncedSalesTotal(int adminId, DateTime day) async {
     final rows = await (_db.select(_db.outboxSale)

@@ -9,6 +9,7 @@ import '../../core/network/api_client.dart';
 import '../receipt/receipt_printer_service.dart';
 import '../sync/sync_engine.dart';
 import 'actual_cash_dialog.dart';
+import 'cash_check.dart';
 import 'offline_payout.dart';
 import 'payout_dialog.dart';
 import 'shift_repository.dart';
@@ -212,6 +213,22 @@ class ShiftController extends ChangeNotifier {
     unawaited(_syncInBackground());
   }
 
+  /// The register by the books for the cash count (docs §16): balance +
+  /// recent sales; offline a saved copy plus what's still queued. null if
+  /// unknown.
+  Future<CashCheck?> cashCheck({int? warehouseId}) async {
+    try {
+      final data = await repository.cashRegister(warehouseId: warehouseId).timeout(const Duration(seconds: 6));
+      if (data == null) return null;
+      // Still queued = not in the server's balance (nor in a saved copy of
+      // it): offline sales and payouts.
+      final pending = syncEngine == null ? 0.0 : await syncEngine!.unsyncedCashSince(null);
+      return CashCheck.fromRegister(data, pendingCash: pending);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Online payout (`finish-work`); booked as paid today locally too.
   Future<ShiftPayout> finishWork() async {
     final result = await repository.finishWork();
@@ -390,6 +407,10 @@ class _ShiftBarState extends State<ShiftBar> {
   /// is issued after the shift is already closed.
   String? _lastWarehouseName;
 
+  /// Warehouse of the last open shift - its register is the one counted
+  /// after the payout, when the shift is already closed.
+  int? _lastWarehouseId;
+
   ShiftController get _controller => widget.controller;
 
   @override
@@ -509,6 +530,10 @@ class _ShiftBarState extends State<ShiftBar> {
         context,
         title: 'Наличные на начало смены',
         hint: 'Посчитайте наличные в кассе и введите сумму.',
+        check: _controller.cashCheck(
+          warehouseId: warehouseId ?? (widget.warehouseIds.length == 1 ? widget.warehouseIds.first : null),
+        ),
+        onOpenOrder: _openOrder,
       );
       if (actualCash == null) return;
       await _controller.start(warehouseId: warehouseId, warehouseName: warehouseName, actualCash: actualCash);
@@ -589,13 +614,17 @@ class _ShiftBarState extends State<ShiftBar> {
   /// AFTER the payout is already handed out, never before (docs §16/§18:
   /// this is what fixed the double-deduction bug). Non-fatal: the payout
   /// already happened either way, a failure here just means the count has
-  /// to be entered again later (e.g. a manual revision).
+  /// to be entered again later (e.g. a manual revision). Shows the expected
+  /// cash (already net of this payout), the difference and orders of that
+  /// amount.
   Future<void> _askAndRecordActualCash() async {
     if (!mounted) return;
     final actualCash = await askActualCash(
       context,
       title: 'Наличные на конец смены',
       hint: 'Заберите зарплату, затем посчитайте, сколько наличных осталось в кассе, и введите сумму.',
+      check: _controller.cashCheck(warehouseId: _lastWarehouseId),
+      onOpenOrder: _openOrder,
     );
     if (actualCash == null) return;
     try {
@@ -603,6 +632,13 @@ class _ShiftBarState extends State<ShiftBar> {
     } catch (e) {
       if (mounted) _showError(apiErrorMessage(e, 'Зарплата выдана, но не удалось записать остаток кассы'));
     }
+  }
+
+  void _openOrder(int orderId) {
+    showDialog<void>(
+      context: context,
+      builder: (_) => OrderDetailsDialog(orderId: orderId, repository: _controller.repository),
+    );
   }
 
   Future<bool?> _printSlip(ShiftPayout payout, DateTime at, {bool offline = false}) async {
@@ -731,6 +767,7 @@ class _ShiftBarState extends State<ShiftBar> {
     final status = _controller.status;
     final open = status.open;
     if (open && status.warehouseName != null) _lastWarehouseName = status.warehouseName;
+    if (open && status.warehouseId != null) _lastWarehouseId = status.warehouseId;
     final scheme = Theme.of(context).colorScheme;
 
     final List<Widget> info;

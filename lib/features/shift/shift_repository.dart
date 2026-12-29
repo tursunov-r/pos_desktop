@@ -254,6 +254,22 @@ class ShiftRepository {
     await _apiClient.post<dynamic>('/admin/shifts/end');
   }
 
+  /// The register of [warehouseId] (or of the admin's active warehouse,
+  /// `cash-register/mine`): `{register: {balance}, transactions: [...]}`.
+  /// null if there's no warehouse to resolve. Served from the saved copy
+  /// when offline (ApiClient response cache).
+  Future<Map<String, dynamic>?> cashRegister({int? warehouseId}) async {
+    var ownerType = 'warehouse';
+    var ownerId = warehouseId;
+    if (ownerId == null) {
+      final mine = (await _apiClient.get<Map<String, dynamic>>('/admin/cash-register/mine')).data;
+      ownerId = (mine?['owner_id'] as num?)?.toInt();
+      ownerType = mine?['owner_type']?.toString() ?? ownerType;
+      if (ownerId == null) return null;
+    }
+    return (await _apiClient.get<Map<String, dynamic>>('/admin/cash-register/$ownerType/$ownerId')).data;
+  }
+
   Future<ShiftPayout> payoutPreview() async {
     final response = await _apiClient.get<Map<String, dynamic>>('/admin/shifts/payout-preview');
     return ShiftPayout.fromJson(response.data!);
