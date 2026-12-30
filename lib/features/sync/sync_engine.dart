@@ -299,6 +299,7 @@ class SyncEngine {
           title: switch (e.type) {
             'start' => 'Начало смены',
             'finish' => 'Выплата зарплаты',
+            'actual_cash' => 'Остаток кассы',
             _ => 'Завершение смены',
           },
           at: e.occurredAt,
@@ -578,6 +579,7 @@ class SyncEngine {
   /// the server); false = rejected.
   Future<bool?> _sendShiftEvent(OutboxShiftEventData event, List<String> errors) async {
     if (event.type == 'finish') return _sendFinish(event, errors);
+    if (event.type == 'actual_cash') return _sendActualCash(event, errors);
     final isStart = event.type == 'start';
     // Counted cash at the start/end (docs §16) - booked as a recount.
     Object? actualCash;
@@ -614,6 +616,36 @@ class SyncEngine {
         if (ApiClient.isConnectionFailure(statusError)) return null;
       }
       final message = _errorText(e, isStart ? 'Сервер не принял начало смены' : 'Сервер не принял завершение смены');
+      errors.add(message);
+      await (_db.update(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId)))
+          .write(OutboxShiftEventCompanion(lastError: Value(message)));
+      return false;
+    }
+    await _deleteShiftEvent(event);
+    return true;
+  }
+
+  /// Counted cash reported AFTER the payout (docs §16/§18) - queued when
+  /// entered offline, replayed here once the server is reachable again.
+  Future<bool?> _sendActualCash(OutboxShiftEventData event, List<String> errors) async {
+    double? actualCash;
+    try {
+      actualCash = ((jsonDecode(event.payloadJson ?? '{}') as Map)['actual_cash'] as num?)?.toDouble();
+    } catch (_) {}
+    if (actualCash == null) {
+      await _deleteShiftEvent(event);
+      return true;
+    }
+    try {
+      await _apiClient.requestAs<dynamic>(
+        event.adminId,
+        'POST',
+        '/admin/shifts/record-actual-cash',
+        data: {'actual_cash': actualCash},
+      );
+    } catch (e) {
+      if (ApiClient.isConnectionFailure(e)) return null;
+      final message = _errorText(e, 'Сервер не принял остаток кассы');
       errors.add(message);
       await (_db.update(_db.outboxShiftEvent)..where((t) => t.clientActionId.equals(event.clientActionId)))
           .write(OutboxShiftEventCompanion(lastError: Value(message)));

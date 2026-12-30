@@ -249,9 +249,9 @@ class ShiftRepository {
 
   /// Closes the open shift; the server accrues the shift wage at this point
   /// (before that, `payout-preview` doesn't include the running shift).
-  /// [actualCash] - counted cash at closing (recount «Факт на конец смены»).
-  Future<void> end({double? actualCash}) async {
-    await _apiClient.post<dynamic>('/admin/shifts/end', data: {'actual_cash': ?actualCash});
+  /// No `actual_cash` here on purpose - see [recordActualCash].
+  Future<void> end() async {
+    await _apiClient.post<dynamic>('/admin/shifts/end');
   }
 
   Future<ShiftPayout> payoutPreview() async {
@@ -263,6 +263,13 @@ class ShiftRepository {
   Future<ShiftPayout> finishWork() async {
     final response = await _apiClient.post<Map<String, dynamic>>('/admin/shifts/finish-work');
     return ShiftPayout.fromJson(response.data!);
+  }
+
+  /// Counted cash AFTER the payout above (docs §16): the cashier takes their
+  /// wage first, then counts what's left and reports that - never before,
+  /// or the payout debits it a second time from an already-net count.
+  Future<void> recordActualCash(double actualCash) async {
+    await _apiClient.post<dynamic>('/admin/shifts/record-actual-cash', data: {'actual_cash': actualCash});
   }
 
   /// `GET /admin/pos/returns/receipt/{orderId}` - the order with its lines

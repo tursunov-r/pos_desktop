@@ -43,7 +43,9 @@ class _NoServer extends ShiftRepository {
   @override
   Future<void> start({int? warehouseId, double? actualCash}) async => throw _down();
   @override
-  Future<void> end({double? actualCash}) async => throw _down();
+  Future<void> end() async => throw _down();
+  @override
+  Future<void> recordActualCash(double actualCash) async => throw _down();
 }
 
 void main() {
@@ -97,14 +99,21 @@ void main() {
     expect(second.status.warehouseName, 'Склад 1');
     expect(second.status.startedAt, isNotNull);
 
-    expect(await second.end(actualCash: 11500.5), isFalse); // closed locally, not on the server
+    expect(await second.end(), isFalse); // closed locally, not on the server
     expect(second.status.open, isFalse);
 
+    // Counted cash reported only AFTER the payout now (docs §18) - `end`
+    // itself never carries it, so it never gets debited twice.
+    await second.recordActualCash(11500.5);
+
     final events = await db.select(db.outboxShiftEvent).get();
-    expect(events.map((e) => e.type), ['start', 'end']);
+    expect(events.map((e) => e.type), ['start', 'end', 'actual_cash']);
     expect(events.first.warehouseId, 3);
-    // Counted cash travels with the queued events (docs §16).
-    expect(events.map((e) => e.payloadJson), ['{"actual_cash":12000.0}', '{"actual_cash":11500.5}']);
+    expect(events.map((e) => e.payloadJson), [
+      '{"actual_cash":12000.0}',
+      null,
+      '{"actual_cash":11500.5}',
+    ]);
     expect(events.every((e) => e.adminId == 7), isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 50)); // let the background sync attempt finish
   });

@@ -298,7 +298,7 @@ class ShiftController extends ChangeNotifier {
   /// server sees the shift's sales before it closes. Returns true if the
   /// shift was closed ON THE SERVER (the payout can be computed right away),
   /// false if it was closed locally and will be synced later.
-  Future<bool> end({double? actualCash}) async {
+  Future<bool> end() async {
     var pending = 0;
     if (_offlineCapable) {
       await syncEngine!.syncNow().timeout(const Duration(seconds: 30), onTimeout: () => false);
@@ -309,7 +309,7 @@ class ShiftController extends ChangeNotifier {
     }
     if (pending == 0 && await _online()) {
       try {
-        await repository.end(actualCash: actualCash);
+        await repository.end();
         await refresh();
         return true;
       } catch (e) {
@@ -317,12 +317,7 @@ class ShiftController extends ChangeNotifier {
       }
     }
     if (!_offlineCapable) throw StateError('Нет связи с сервером');
-    await syncEngine!.enqueueShiftEvent(
-      adminId: adminId!,
-      type: 'end',
-      occurredAt: DateTime.now(),
-      payload: actualCash == null ? null : {'actual_cash': actualCash},
-    );
+    await syncEngine!.enqueueShiftEvent(adminId: adminId!, type: 'end', occurredAt: DateTime.now());
     _status = ShiftStatus(
       open: false,
       todayWage: _status.todayWage,
@@ -335,6 +330,28 @@ class ShiftController extends ChangeNotifier {
     notifyListeners();
     unawaited(_syncInBackground());
     return false;
+  }
+
+  /// Counted cash AFTER the payout (docs §16/§18) - separate from [end] on
+  /// purpose, see [ShiftRepository.recordActualCash]. Queued for later
+  /// replay if the server can't be reached right now; never blocks the
+  /// payout the cashier already received.
+  Future<void> recordActualCash(double actualCash) async {
+    if (await _online()) {
+      try {
+        await repository.recordActualCash(actualCash);
+        return;
+      } catch (e) {
+        if (!_offlineCapable || !ApiClient.isConnectionFailure(e)) rethrow;
+      }
+    }
+    if (!_offlineCapable) throw StateError('Нет связи с сервером');
+    await syncEngine!.enqueueShiftEvent(
+      adminId: adminId!,
+      type: 'actual_cash',
+      occurredAt: DateTime.now(),
+      payload: {'actual_cash': actualCash},
+    );
   }
 }
 
@@ -528,7 +545,9 @@ class _ShiftBarState extends State<ShiftBar> {
 
   /// Same order as the web admin's "Моя смена" page: end the shift first
   /// (that's when the server accrues the shift wage), then show the payout
-  /// breakdown and fix it with finish-work.
+  /// breakdown and fix it with finish-work. The cash count happens LAST, in
+  /// [_askAndRecordActualCash] - never before the payout, or it debits the
+  /// wage a second time from an already-net count (docs §16/§18).
   Future<void> _endShift() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -546,22 +565,13 @@ class _ShiftBarState extends State<ShiftBar> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    // Counted BEFORE the payout: the shift is closed first and the wage is
-    // taken from the register after that (docs §16).
-    final actualCash = await askActualCash(
-      context,
-      title: 'Наличные на конец смены',
-      hint: 'Посчитайте наличные в кассе сейчас, ДО выплаты зарплаты, и введите сумму. '
-          'Зарплату вы заберёте на следующем шаге.',
-    );
-    if (actualCash == null) return;
     // What the offline payout needs about this shift - gone once it's closed.
     final startedAt = _controller.status.startedAt;
     final settings = _controller.status.wageSettings;
     setState(() => _busy = true);
     bool closedOnServer;
     try {
-      closedOnServer = await _controller.end(actualCash: actualCash);
+      closedOnServer = await _controller.end();
     } catch (e) {
       _showError(apiErrorMessage(e, 'Не удалось завершить смену'));
       if (mounted) setState(() => _busy = false);
@@ -572,6 +582,26 @@ class _ShiftBarState extends State<ShiftBar> {
       await _issuePayout(startedAt: startedAt, settings: settings);
     } else {
       await _issueOfflinePayout(startedAt: startedAt, settings: settings);
+    }
+  }
+
+  /// Asks what's physically left in the till and sends it - called only
+  /// AFTER the payout is already handed out, never before (docs §16/§18:
+  /// this is what fixed the double-deduction bug). Non-fatal: the payout
+  /// already happened either way, a failure here just means the count has
+  /// to be entered again later (e.g. a manual revision).
+  Future<void> _askAndRecordActualCash() async {
+    if (!mounted) return;
+    final actualCash = await askActualCash(
+      context,
+      title: 'Наличные на конец смены',
+      hint: 'Заберите зарплату, затем посчитайте, сколько наличных осталось в кассе, и введите сумму.',
+    );
+    if (actualCash == null) return;
+    try {
+      await _controller.recordActualCash(actualCash);
+    } catch (e) {
+      if (mounted) _showError(apiErrorMessage(e, 'Зарплата выдана, но не удалось записать остаток кассы'));
     }
   }
 
@@ -626,6 +656,7 @@ class _ShiftBarState extends State<ShiftBar> {
       _showError(apiErrorMessage(e, 'Не удалось сохранить выплату'));
       return;
     }
+    await _askAndRecordActualCash();
     if (!mounted) return;
     await showDialog<void>(
       context: context,
@@ -666,6 +697,7 @@ class _ShiftBarState extends State<ShiftBar> {
       if (confirmed != true) return;
       final result = await _controller.finishWork();
       final paidAt = DateTime.now();
+      await _askAndRecordActualCash();
       if (!mounted) return;
       final printer = widget.printerService;
       await showDialog<void>(

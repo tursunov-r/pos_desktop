@@ -485,6 +485,38 @@ void main() {
     expect((await payoutStore.paidOn(7, t0)).commission, -500);
   });
 
+  test('counted cash entered offline replays as record-actual-cash, after end/finish (docs §18)', () async {
+    await credentialStore.saveAfterPinLogin(adminId: 7, permissions: const [], refreshToken: 'rt');
+    final t0 = DateTime.utc(2026, 12, 29, 16);
+    // Enqueued out of order on purpose - replay must still go end -> finish
+    // -> actual_cash, never actual_cash before finish (that's the bug this
+    // fixes: a recount booked before the payout gets debited a second time).
+    await syncEngine.enqueueShiftEvent(
+      adminId: 7,
+      type: 'actual_cash',
+      occurredAt: t0.add(const Duration(seconds: 10)),
+      payload: {'actual_cash': 37500},
+    );
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'finish', occurredAt: t0.add(const Duration(seconds: 5)));
+    await syncEngine.enqueueShiftEvent(adminId: 7, type: 'end', occurredAt: t0);
+    adapter.responses['/admin/shifts/end'] = {'id': 1};
+    adapter.responses['/admin/shifts/finish-work'] = {
+      'wage_amount': 7000,
+      'commission_amount': 0,
+      'total_amount': 7000,
+      'applicable_percent': 0,
+    };
+    adapter.responses['/admin/shifts/record-actual-cash'] = {'message': 'ok'};
+
+    expect(await syncEngine.syncNow(), isTrue);
+
+    final shiftCalls = adapter.requests.where((r) => r.path.startsWith('/admin/shifts/')).toList();
+    expect(shiftCalls.map((r) => r.path),
+        ['/admin/shifts/end', '/admin/shifts/finish-work', '/admin/shifts/record-actual-cash']);
+    expect((shiftCalls.last.data as Map)['actual_cash'], 37500);
+    expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
+  });
+
   test('no connection: everything stays queued (survives until the server is back)', () async {
     await syncEngine.enqueueShiftEvent(adminId: 7, type: 'start', warehouseId: 3);
     await insertOutboxSale('action-1');
