@@ -18,19 +18,36 @@ Future<double?> askActualCash(
   required String hint,
   Future<CashCheck?>? check,
   void Function(int orderId)? onOpenOrder,
+  bool showLastShift = false,
 }) => showDialog<double>(
   context: context,
   barrierDismissible: false,
-  builder: (context) => ActualCashDialog(title: title, hint: hint, check: check, onOpenOrder: onOpenOrder),
+  builder: (context) => ActualCashDialog(
+        title: title,
+        hint: hint,
+        check: check,
+        onOpenOrder: onOpenOrder,
+        showLastShift: showLastShift,
+      ),
 );
 
 class ActualCashDialog extends StatefulWidget {
-  const ActualCashDialog({super.key, required this.title, required this.hint, this.check, this.onOpenOrder});
+  const ActualCashDialog({
+    super.key,
+    required this.title,
+    required this.hint,
+    this.check,
+    this.onOpenOrder,
+    this.showLastShift = false,
+  });
 
   final String title;
   final String hint;
   final Future<CashCheck?>? check;
   final void Function(int orderId)? onOpenOrder;
+
+  /// Start of a shift: show what the previous shift left in the drawer.
+  final bool showLastShift;
 
   @override
   State<ActualCashDialog> createState() => _ActualCashDialogState();
@@ -184,16 +201,49 @@ class _ActualCashDialogState extends State<ActualCashDialog> {
         SizedBox(height: 12),
       ];
     }
+    final last = widget.showLastShift ? _check?.lastShiftEnd : null;
+    final lastSection = <Widget>[
+      if (last != null) ...[
+        Wrap(
+          spacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            const Text('Должно быть по факту прошлой смены:', style: TextStyle(fontSize: 16)),
+            Text(formatMoney(last.amount), style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+          ],
+        ),
+        Text(
+          [
+            'посчитано при закрытии смены',
+            if (last.at != null) _dateTime(last.at!.toLocal()),
+            if (last.by != null && last.by!.isNotEmpty) last.by!,
+          ].join(' · '),
+          style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+        ),
+        const SizedBox(height: 8),
+      ],
+    ];
     final expected = _check?.expected;
     if (expected == null) {
       if (widget.check == null) return const [];
       return [
-        Text('Остаток по учёту узнать не удалось', style: TextStyle(color: Colors.grey.shade700)),
+        ...lastSection,
+        if (last == null) Text('Остаток по учёту узнать не удалось', style: TextStyle(color: Colors.grey.shade700)),
         const SizedBox(height: 12),
       ];
     }
     final asOf = _check!.asOf;
+    // After the previous shift's count the register only moves by deposits,
+    // withdrawals, web orders...: then the books differ from that count.
+    final movedSince = last != null && (expected - last.amount).abs() >= 1;
+    if (last != null && !movedSince && asOf == null) return [...lastSection, const SizedBox(height: 4)];
     return [
+      ...lastSection,
+      if (movedSince)
+        Text(
+          'После закрытия прошлой смены по кассе были операции (внос, инкассация, заказы):',
+          style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
+        ),
       Wrap(
         spacing: 8,
         crossAxisAlignment: WrapCrossAlignment.center,

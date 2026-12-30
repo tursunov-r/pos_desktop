@@ -216,18 +216,38 @@ class ShiftController extends ChangeNotifier {
   /// The register by the books for the cash count (docs §16): balance +
   /// recent sales; offline a saved copy plus what's still queued. null if
   /// unknown.
-  Future<CashCheck?> cashCheck({int? warehouseId}) async {
+  ///
+  /// [atShiftStart]: also what the previous shift left - from the server's
+  /// shift-end recount or this terminal's own record of it; with no register
+  /// data at all that count (plus cash queued since) is the expected amount.
+  Future<CashCheck?> cashCheck({int? warehouseId, bool atShiftStart = false}) async {
+    ShiftEndCount? local;
+    if (atShiftStart && warehouseId != null) {
+      try {
+        final json = await store?.readMap(_shiftEndKey(warehouseId));
+        if (json != null) local = ShiftEndCount.fromJson(json);
+      } catch (_) {}
+    }
+    Future<CashCheck?> fromLocalOnly() async {
+      if (local == null) return null;
+      final since = syncEngine == null ? 0.0 : await syncEngine!.unsyncedCashSince(local!.at);
+      return CashCheck(expected: local!.amount + since, asOf: local!.at, sales: const [], lastShiftEnd: local);
+    }
+
     try {
       final data = await repository.cashRegister(warehouseId: warehouseId).timeout(const Duration(seconds: 6));
-      if (data == null) return null;
+      if (data == null) return fromLocalOnly();
       // Still queued = not in the server's balance (nor in a saved copy of
       // it): offline sales and payouts.
       final pending = syncEngine == null ? 0.0 : await syncEngine!.unsyncedCashSince(null);
-      return CashCheck.fromRegister(data, pendingCash: pending);
+      final check = CashCheck.fromRegister(data, pendingCash: pending);
+      return atShiftStart ? check.withLocalShiftEnd(local) : CashCheck(expected: check.expected, asOf: check.asOf, sales: check.sales);
     } catch (_) {
-      return null;
+      return fromLocalOnly();
     }
   }
+
+  static String _shiftEndKey(int warehouseId) => 'cash.shift_end.$warehouseId';
 
   /// Online payout (`finish-work`); booked as paid today locally too.
   Future<ShiftPayout> finishWork() async {
@@ -353,8 +373,22 @@ class ShiftController extends ChangeNotifier {
   /// purpose, see [ShiftRepository.recordActualCash]. Queued for later
   /// replay if the server can't be reached right now; never blocks the
   /// payout the cashier already received.
-  Future<void> recordActualCash(double actualCash) async {
-    if (await _online()) {
+  Future<void> recordActualCash(double actualCash, {int? warehouseId, String? countedBy}) async {
+    if (warehouseId != null) {
+      try {
+        await store?.write(
+          _shiftEndKey(warehouseId),
+          ShiftEndCount(amount: actualCash, at: DateTime.now(), by: countedBy).toJson(),
+        );
+      } catch (_) {}
+    }
+    // Anything of this admin still queued (an offline payout, the shift
+    // end, sales) must reach the server FIRST: a count sent ahead of a
+    // queued payout gets the wage debited a second time (docs §18), ahead of
+    // a queued cash sale - that sale added on top of the count. So it
+    // queues behind them instead of going out now.
+    final pending = _offlineCapable ? await syncEngine!.pendingFor(adminId!) : 0;
+    if (pending == 0 && await _online()) {
       try {
         await repository.recordActualCash(actualCash);
         return;
@@ -532,8 +566,10 @@ class _ShiftBarState extends State<ShiftBar> {
         hint: 'Посчитайте наличные в кассе и введите сумму.',
         check: _controller.cashCheck(
           warehouseId: warehouseId ?? (widget.warehouseIds.length == 1 ? widget.warehouseIds.first : null),
+          atShiftStart: true,
         ),
         onOpenOrder: _openOrder,
+        showLastShift: true,
       );
       if (actualCash == null) return;
       await _controller.start(warehouseId: warehouseId, warehouseName: warehouseName, actualCash: actualCash);
@@ -628,7 +664,7 @@ class _ShiftBarState extends State<ShiftBar> {
     );
     if (actualCash == null) return;
     try {
-      await _controller.recordActualCash(actualCash);
+      await _controller.recordActualCash(actualCash, warehouseId: _lastWarehouseId, countedBy: widget.adminName);
     } catch (e) {
       if (mounted) _showError(apiErrorMessage(e, 'Зарплата выдана, но не удалось записать остаток кассы'));
     }

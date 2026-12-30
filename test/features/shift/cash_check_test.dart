@@ -44,4 +44,23 @@ void main() {
     expect(SyncEngine.saleCashPart('{"payment_method":"mixed","cash_amount":300,"cart":{"items":[{"unit_price":500,"quantity":2}]}}'), 300);
     expect(SyncEngine.saleCashPart('{"cart":{"items":[{"unit_price":500,"quantity":2}]}}'), 1000);
   });
+
+  test('what the previous shift left: the latest shift-end recount, or the newer local record', () {
+    final check = CashCheck.fromRegister({
+      'register': {'balance': 30000},
+      'transactions': [
+        {'type': 'recount', 'reference_type': 'admin_shift_end', 'balance_after': 25000, 'created_at': '2026-12-30 18:00:00', 'created_by_admin_name': 'Наталья'},
+        {'type': 'recount', 'reason': 'Факт на начало смены', 'balance_after': 26000, 'created_at': '2026-12-30 09:00:00'},
+        {'type': 'recount', 'reason': 'Факт на конец смены', 'balance_after': 20000, 'created_at': '2026-12-29 18:00:00'},
+      ],
+    });
+    expect(check.lastShiftEnd!.amount, 25000);
+    expect(check.lastShiftEnd!.by, 'Наталья');
+
+    final newer = ShiftEndCount(amount: 24000, at: DateTime.utc(2026, 12, 31, 13));
+    expect(check.withLocalShiftEnd(newer).lastShiftEnd!.amount, 24000);
+    final older = ShiftEndCount(amount: 1, at: DateTime.utc(2026, 12, 1));
+    expect(check.withLocalShiftEnd(older).lastShiftEnd!.amount, 25000);
+    expect(ShiftEndCount.fromJson(newer.toJson()).amount, 24000);
+  });
 }

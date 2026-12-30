@@ -616,11 +616,15 @@ class SyncEngine {
     if (event.type == 'finish') return _sendFinish(event, errors);
     if (event.type == 'actual_cash') return _sendActualCash(event, errors);
     final isStart = event.type == 'start';
-    // Counted cash at the start/end (docs §16) - booked as a recount.
+    // Counted cash at the shift START (docs §16) - booked as a recount. Never
+    // with the end: an `end` queued by 1.0.7 may still carry a count taken
+    // before the payout, and sending it would debit the wage twice (§18).
     Object? actualCash;
-    try {
-      actualCash = (jsonDecode(event.payloadJson ?? '{}') as Map)['actual_cash'];
-    } catch (_) {}
+    if (isStart) {
+      try {
+        actualCash = (jsonDecode(event.payloadJson ?? '{}') as Map)['actual_cash'];
+      } catch (_) {}
+    }
     try {
       await _apiClient.requestAs<dynamic>(
         event.adminId,

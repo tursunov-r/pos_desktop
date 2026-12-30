@@ -73,4 +73,31 @@ void main() {
     expect(find.text('Совпадает с учётом'), findsOneWidget);
     expect(find.textContaining('Убедитесь в терминале'), findsNothing);
   });
+
+  testWidgets('shift start: shows what the previous shift left', (tester) async {
+    tester.view.physicalSize = const Size(1200, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final check = CashCheck.fromRegister({
+      'register': {'balance': 25000},
+      'transactions': [
+        {'type': 'recount', 'reference_type': 'admin_shift_end', 'balance_after': 25000, 'created_at': '2026-12-30 18:00:00', 'created_by_admin_name': 'Наталья'},
+      ],
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ActualCashDialog(title: 'Наличные', hint: 'Посчитайте', check: Future.value(check), showLastShift: true),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Должно быть по факту прошлой смены:'), findsOneWidget);
+    expect(find.text(formatMoney(25000)), findsOneWidget);
+    expect(find.textContaining('Наталья'), findsOneWidget);
+    // Same as the books -> no second line.
+    expect(find.text('По учёту в кассе должно быть:'), findsNothing);
+
+    await tester.enterText(find.byKey(const ValueKey('actual-cash-field')), '24000');
+    await tester.pump();
+    expect(find.text('Недостача: ${formatMoney(1000)}'), findsOneWidget);
+  });
 }

@@ -517,6 +517,23 @@ void main() {
     expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
   });
 
+  test('an end queued by 1.0.7 with a pre-payout count is sent WITHOUT actual_cash (docs §18)', () async {
+    await credentialStore.saveAfterPinLogin(adminId: 7, permissions: const [], refreshToken: 'rt');
+    await syncEngine.enqueueShiftEvent(
+      adminId: 7,
+      type: 'end',
+      occurredAt: DateTime.utc(2026, 12, 30, 16),
+      payload: {'actual_cash': 37500},
+    );
+    adapter.responses['/admin/shifts/end'] = {'id': 1};
+
+    expect(await syncEngine.syncNow(), isTrue);
+
+    final end = adapter.requests.singleWhere((r) => r.path == '/admin/shifts/end');
+    expect((end.data as Map).containsKey('actual_cash'), isFalse);
+    expect(await db.select(db.outboxShiftEvent).get(), isEmpty);
+  });
+
   test('no connection: everything stays queued (survives until the server is back)', () async {
     await syncEngine.enqueueShiftEvent(adminId: 7, type: 'start', warehouseId: 3);
     await insertOutboxSale('action-1');

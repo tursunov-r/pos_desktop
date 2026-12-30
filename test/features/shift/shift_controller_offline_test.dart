@@ -48,6 +48,21 @@ class _NoServer extends ShiftRepository {
   Future<void> recordActualCash(double actualCash) async => throw _down();
 }
 
+class _Online implements ConnectivitySource {
+  @override
+  Future<List<ConnectivityResult>> checkConnectivity() async => [ConnectivityResult.wifi];
+  @override
+  Stream<List<ConnectivityResult>> get onConnectivityChanged => const Stream.empty();
+}
+
+/// Server reachable; records the counts sent to `record-actual-cash`.
+class _CountingServer extends ShiftRepository {
+  _CountingServer(ApiClient api) : super(apiClient: api);
+  final sent = <double>[];
+  @override
+  Future<void> recordActualCash(double actualCash) async => sent.add(actualCash);
+}
+
 void main() {
   late AppDatabase db;
   late SyncEngine sync;
@@ -116,5 +131,34 @@ void main() {
     ]);
     expect(events.every((e) => e.adminId == 7), isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 50)); // let the background sync attempt finish
+  });
+
+  test('a count never overtakes a queued payout or sale: it queues behind them even when online (docs §18)', () async {
+    final api = ApiClient(
+      dio: Dio(),
+      credentialStore: CredentialStore(secureStorage: _Storage(), iterations: 1, memoryPowerOf2: 8),
+    );
+    final online = ConnectivityService(connectivitySource: _Online());
+    final server = _CountingServer(api);
+    final shift = ShiftController(
+      repository: server,
+      syncEngine: sync,
+      store: LocalStore(db),
+      connectivity: online,
+      adminId: 7,
+    );
+
+    // Nothing queued -> sent right away; remembered for the next shift start.
+    await shift.recordActualCash(30000, warehouseId: 3, countedBy: 'Наталья');
+    expect(server.sent, [30000]);
+    expect((await LocalStore(db).readMap('cash.shift_end.3'))!['amount'], 30000);
+
+    // An offline payout still queued -> the count waits behind it.
+    await sync.enqueueShiftEvent(adminId: 7, type: 'finish', occurredAt: DateTime.now(), payload: {'total_amount': 7000});
+    await shift.recordActualCash(23000, warehouseId: 3);
+    expect(server.sent, [30000]);
+    final events = await db.select(db.outboxShiftEvent).get();
+    expect(events.map((e) => e.type), ['finish', 'actual_cash']);
+    expect(events.last.payloadJson, '{"actual_cash":23000.0}');
   });
 }
